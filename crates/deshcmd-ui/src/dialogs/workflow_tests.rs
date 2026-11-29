@@ -105,6 +105,22 @@ fn new_text_file_uses_first_free_suffix_and_focuses_the_created_file() {
 }
 
 #[test]
+fn new_folder_focuses_the_created_folder_in_the_current_listing() {
+    let mut session = Session::new();
+    for (name, visible_name) in [("created", "created"), ("nested/child", "nested")] {
+        let mut folder = session.dialog(Tool::NewFolder);
+        folder.primary = name.into();
+        session.submit(&folder);
+
+        assert!(session.left.join(name).is_dir());
+        let tab = session.app.engine.tab(Side::Left);
+        assert_eq!(tab.base(), session.left);
+        assert_eq!(tab.current().unwrap().path, session.left.join(visible_name));
+        assert!(session.app.engine.take_cursor_restored(Side::Left));
+    }
+}
+
+#[test]
 fn create_rename_link_and_comment_dialogs_validate_and_apply() {
     let mut session = Session::new();
     let mut folder = session.dialog(Tool::NewFolder);

@@ -1932,7 +1932,11 @@ impl App {
                     {
                         return Err("Enter a folder name or a relative path of new folders".into());
                     }
-                    queue(Operation::Mkdir(base.join(relative)))
+                    Action::Command(Command::CreateFolder {
+                        side,
+                        path: base.join(relative),
+                        hold: held,
+                    })
                 }
                 Tool::NewFile => Action::Command(Command::CreateFile {
                     side,

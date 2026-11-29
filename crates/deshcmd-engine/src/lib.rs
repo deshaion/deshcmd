@@ -819,6 +819,11 @@ pub enum Command {
     RemoveFavorite(usize),
     Queue(Operation, bool),
     QueueFor(Side, Operation, bool),
+    CreateFolder {
+        side: Side,
+        path: PathBuf,
+        hold: bool,
+    },
     CreateFile {
         side: Side,
         path: PathBuf,
@@ -1500,6 +1505,14 @@ impl Engine {
                 self.queue_job(self.settings.active, operation, hold, None)
             }
             Command::QueueFor(side, operation, hold) => self.queue_job(side, operation, hold, None),
+            Command::CreateFolder { side, path, hold } => {
+                let tab = self.tab(side);
+                let focus = path
+                    .ancestors()
+                    .find(|folder| folder.parent() == Some(tab.base()))
+                    .map(|folder| (tab.id, folder.to_path_buf()));
+                self.queue_job(side, Operation::Mkdir(path), hold, focus);
+            }
             Command::CreateFile { side, path, hold } => {
                 let focus = (self.tab(side).id, path.clone());
                 self.queue_job(side, Operation::Create(path), hold, Some(focus));
