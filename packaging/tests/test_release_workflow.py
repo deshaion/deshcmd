@@ -1,7 +1,11 @@
+import hashlib
+import io
 import json
 import os
 import pathlib
+import runpy
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -12,10 +16,38 @@ class ReleaseWorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = pathlib.Path(__file__).resolve().parents[2]
+        script = runpy.run_path(str(root / "packaging/sign-update.py"))
+        cls.describe_asset = staticmethod(script["describe_asset"])
         cls.workflow = yaml.load(
             (root / ".github/workflows/build-packages.yml").read_text(),
             Loader=yaml.BaseLoader,
         )
+
+    def test_macos_manifest_hashes_the_bundle_archive_and_its_executable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = pathlib.Path(temporary) / "deshcmd-macos-aarch64-app.tar.gz"
+            for entries in [
+                {
+                    "DeshCmd.app/Contents/MacOS/deshcmd": b"Mach-O fixture",
+                    "DeshCmd.app/Contents/Info.plist": b"plist fixture",
+                },
+                {"deshcmd": b"Mach-O fixture"},
+            ]:
+                with tarfile.open(path, "w:gz") as archive:
+                    for name, data in entries.items():
+                        entry = tarfile.TarInfo(name)
+                        entry.size = len(data)
+                        archive.addfile(entry, io.BytesIO(data))
+                if "deshcmd" in entries:
+                    with self.assertRaises(ValueError):
+                        self.describe_asset(path)
+                else:
+                    asset = self.describe_asset(path)
+                    self.assertEqual(asset["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+                    self.assertEqual(
+                        asset["executable_sha256"],
+                        hashlib.sha256(b"Mach-O fixture").hexdigest(),
+                    )
 
     def test_only_promotes_after_signed_assets_are_uploaded(self):
         self.assertEqual(set(self.workflow["on"]), {"workflow_dispatch"})

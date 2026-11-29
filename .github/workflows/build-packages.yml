@@ -122,13 +122,13 @@ jobs:
           package="dist/deshcmd-$version-$ARCH.$EXTENSION"
           if [[ "$RUNNER_OS" == Windows ]]; then
             package="dist/deshcmd-windows-${ARCH/x86_64/x64}-$version.exe"
-          elif [[ "$EXTENSION" == AppImage || "$EXTENSION" == dmg ]]; then
+          elif [[ "$EXTENSION" == AppImage || ( "$EXTENSION" == dmg && "$BUILD_STANDALONE" != true ) ]]; then
             package="dist/deshcmd-$version-$ARCH-no-updater.$EXTENSION"
           fi
           printf 'VERSION=%s\nPACKAGE=%s\n' "$version" "$package" >> "$GITHUB_ENV"
 
       - name: Build desktop executable
-        if: matrix.extension != '' && (runner.os != 'Windows' || env.BUILD_STANDALONE != 'true')
+        if: matrix.extension != '' && runner.os != 'macOS' && (runner.os != 'Windows' || env.BUILD_STANDALONE != 'true')
         run: cargo +stable build --locked --release --package deshcmd --target "$TARGET"
 
       - name: Package Linux AppImage
@@ -157,9 +157,20 @@ jobs:
           desktop-file-validate "$appdir/deshcmd.desktop"
           APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --runtime-file "$runtime" "$appdir" "$PACKAGE"
 
-      - name: Package macOS disk image
+      - name: Build and package macOS app
         if: runner.os == 'macOS'
+        env:
+          DESHCMD_UPDATE_PUBLIC_KEY: ${{ vars.DESHCMD_UPDATE_PUBLIC_KEY }}
         run: |
+          features=()
+          if [[ "$BUILD_STANDALONE" == true ]]; then
+            features=(--features standalone-updater)
+          fi
+          cargo +stable build --locked --release --package deshcmd --target "$TARGET" "${features[@]}"
+          if [[ "$BUILD_STANDALONE" == true ]]; then
+            cargo +stable test --locked --release --package deshcmd --target "$TARGET" "${features[@]}" --bin deshcmd updater::
+          fi
+
           staging="$RUNNER_TEMP/deshcmd-dmg"
           app="$staging/DeshCmd.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -190,8 +201,17 @@ jobs:
           hdiutil create -volname DeshCmd -srcfolder "$staging" -fs HFS+ -format UDZO "$PACKAGE"
           hdiutil verify "$PACKAGE"
 
+          if [[ "$BUILD_STANDALONE" == true ]]; then
+            asset="dist/deshcmd-macos-$ARCH-app.tar.gz"
+            COPYFILE_DISABLE=1 tar -czf "$asset" -C "$staging" DeshCmd.app
+            unpacked=$(mktemp -d)
+            tar -xzf "$asset" -C "$unpacked"
+            codesign --verify --deep --strict "$unpacked/DeshCmd.app"
+            printf 'STANDALONE_ASSET=%s\n' "$asset" >> "$GITHUB_ENV"
+          fi
+
       - name: Build and archive standalone executable
-        if: env.BUILD_STANDALONE == 'true'
+        if: env.BUILD_STANDALONE == 'true' && runner.os != 'macOS'
         env:
           DESHCMD_UPDATE_PUBLIC_KEY: ${{ vars.DESHCMD_UPDATE_PUBLIC_KEY }}
         run: |
@@ -199,16 +219,11 @@ jobs:
           executable="target/$TARGET/release"
           case "$RUNNER_OS" in
             Linux) asset="dist/deshcmd-linux-$ARCH.tar.gz" ;;
-            macOS) asset="dist/deshcmd-macos-$ARCH.tar.gz" ;;
             Windows) asset="dist/deshcmd-windows-$ARCH.zip" ;;
           esac
           if [[ "$RUNNER_OS" == Windows ]]; then
             (cd "$executable" && python -m zipfile -c "${GITHUB_WORKSPACE}/$asset" deshcmd.exe)
           else
-            if [[ "$RUNNER_OS" == macOS ]]; then
-              codesign --force --sign - "$executable/deshcmd"
-              codesign --verify --strict "$executable/deshcmd"
-            fi
             COPYFILE_DISABLE=1 tar -czf "$asset" -C "$executable" deshcmd
           fi
           printf 'STANDALONE_ASSET=%s\n' "$asset" >> "$GITHUB_ENV"

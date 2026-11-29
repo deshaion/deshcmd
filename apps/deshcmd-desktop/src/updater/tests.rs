@@ -53,7 +53,7 @@ fn authenticates_the_exact_manifest_and_rejects_replays() {
     assert!(authenticate(&bad_tag, sig.as_ref(), public_key, &current, name).is_err());
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn extracts_only_the_single_expected_executable() {
     use flate2::Compression;
@@ -88,7 +88,7 @@ fn extracts_only_the_single_expected_executable() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn replacement_preserves_the_backup_and_restores_it_on_launch_error() {
     use std::os::unix::fs::PermissionsExt;
