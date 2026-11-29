@@ -2561,16 +2561,57 @@ pub fn path_label(path: &Path) -> String {
 
 fn windows_path_label(path: &str) -> String {
     if let Some(relative) = path.strip_prefix(r"\\?\") {
-        if let Some(unc) = relative.strip_prefix(r"UNC\") {
+        if let Some(unc) = relative.strip_prefix(r"UNC\")
+            && let Some((server, share_path)) = unc.split_once('\\')
+            && !server.is_empty()
+            && !share_path.is_empty()
+            && ordinary_windows_components(unc, 2)
+        {
             return format!(r"\\{unc}");
         }
         if let [drive, b':', b'\\', ..] = relative.as_bytes()
             && drive.is_ascii_alphabetic()
+            && ordinary_windows_components(&relative[3..], 3)
         {
             return relative.to_owned();
         }
     }
     path.to_owned()
+}
+
+fn ordinary_windows_components(path: &str, prefix_len: usize) -> bool {
+    // Keep the verbatim spelling whenever Win32 can normalize or reject the ordinary one.
+    prefix_len + path.encode_utf16().count() < 260
+        && (path.is_empty()
+            || path
+                .strip_suffix('\\')
+                .unwrap_or(path)
+                .split('\\')
+                .all(ordinary_windows_component))
+}
+
+fn ordinary_windows_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with(' ')
+        || name.ends_with('.')
+        || name.ends_with(char::is_whitespace)
+        || name.contains(['/', ':', '*', '?', '"', '<', '>', '|'])
+        || name.bytes().any(|byte| byte < 32)
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+    {
+        return false;
+    }
+    let mut chars = stem.chars();
+    let digit = chars.next_back();
+    !(matches!(digit, Some('0'..='9' | '¹' | '²' | '³'))
+        && (chars.as_str().eq_ignore_ascii_case("COM")
+            || chars.as_str().eq_ignore_ascii_case("LPT")))
 }
 
 pub fn display_name(path: &Path) -> String {

@@ -670,11 +670,12 @@ impl PanelUi {
             } else if (edit.has_focus() || edit.lost_focus())
                 && root.input(|input| input.key_pressed(egui::Key::Enter))
             {
-                if !self.path_draft.trim().is_empty() {
+                let input = dialogs::path_input_text(&self.path_draft);
+                if !input.is_empty() {
                     let path = if self.path_draft == path_label(&self.base) {
                         self.base.clone()
                     } else {
-                        PathBuf::from(self.path_draft.trim())
+                        PathBuf::from(input)
                     };
                     actions.push(Action::Path(side, path));
                 }

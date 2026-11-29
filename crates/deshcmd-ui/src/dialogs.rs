@@ -2813,7 +2813,7 @@ fn prefilled_input(
 }
 
 pub(crate) fn absolute_input(base: &Path, home: &Path, input: &str) -> Result<PathBuf, String> {
-    let input = input.trim();
+    let input = path_input_text(input);
     if input.is_empty() {
         return Err("Enter a path".into());
     }
@@ -2825,6 +2825,14 @@ pub(crate) fn absolute_input(base: &Path, home: &Path, input: &str) -> Result<Pa
     } else {
         base.join(path)
     })
+}
+
+pub(crate) fn path_input_text(input: &str) -> &str {
+    if cfg!(windows) && input.starts_with(r"\\?\") {
+        input
+    } else {
+        input.trim()
+    }
 }
 fn default_text_filename(base: &Path) -> String {
     let mut name = String::from("untitled.txt");

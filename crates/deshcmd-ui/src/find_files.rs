@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use deshcmd_engine::read_pool::ReadPool;
@@ -39,6 +38,27 @@ struct SearchRun {
     options: Options,
 }
 
+struct PickedLocation {
+    id: u64,
+    text: String,
+    native: Option<PathBuf>,
+}
+
+impl PickedLocation {
+    fn edit(&mut self, ui: &mut Ui) {
+        if ui
+            .add(
+                TextEdit::singleline(&mut self.text)
+                    .id(Id::unique(("picked-search-location", self.id)))
+                    .desired_width((ui.available_width() - 38.).max(80.)),
+            )
+            .changed()
+        {
+            self.native = None;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FindFiles {
     pub open: bool,
@@ -48,7 +68,8 @@ pub(crate) struct FindFiles {
     locations: String,
     initial_location: String,
     initial_roots: Vec<Hit>,
-    chosen_locations: HashMap<String, PathBuf>,
+    picked_locations: Vec<PickedLocation>,
+    next_location_id: u64,
     options: Options,
     pool: Option<ReadPool<(), SearchRun>>,
     running: bool,
@@ -95,7 +116,7 @@ impl App {
         find.page = Page::Standard;
         find.scope = Scope::Locations;
         find.locations = path_label(&location.display_path());
-        find.chosen_locations.clear();
+        find.picked_locations.clear();
         find.initial_location.clone_from(&find.locations);
         find.initial_roots = roots(location);
         find.error.clear();
@@ -173,12 +194,7 @@ impl App {
                     .add_enabled(!find.running, egui::Button::new("New Search"))
                     .clicked()
                 {
-                    find.options = Options::default();
-                    find.scope = Scope::Locations;
-                    find.locations.clone_from(&find.initial_location);
-                    find.page = Page::Standard;
-                    find.error.clear();
-                    find.focus_name = true;
+                    find.reset_search();
                 }
                 if !find.error.is_empty() {
                     ui.add(egui::Label::new(label(&find.error, 12., RED)).truncate())
@@ -202,15 +218,7 @@ impl App {
                     .desktop
                     .pick_directory(self.engine.tab(side).base(), "Add search location")
                 {
-                    let find = &mut self.find_files;
-                    if !find.locations.is_empty() && find.locations != find.initial_location {
-                        find.locations.push('\n');
-                    } else {
-                        find.locations.clear();
-                    }
-                    let label = path_label(&path);
-                    find.locations.push_str(&label);
-                    find.chosen_locations.insert(label, path);
+                    self.find_files.choose_directory(path);
                 }
             }
             Some(Action::Open(hit)) => {
@@ -257,23 +265,7 @@ impl App {
         let side = find.side;
         let tab = self.engine.tab(side);
         let mut locations: Vec<Hit> = match find.scope {
-            Scope::Locations
-                if find.locations == find.initial_location
-                    && !find.chosen_locations.contains_key(&find.locations) =>
-            {
-                find.initial_roots.clone()
-            }
-            Scope::Locations => find
-                .locations
-                .lines()
-                .filter(|line| !line.trim().is_empty())
-                .map(|line| {
-                    if let Some(path) = find.chosen_locations.get(line) {
-                        return Ok(Hit::local(path.clone()));
-                    }
-                    absolute_input(tab.base(), &self.engine.home, line).map(Hit::local)
-                })
-                .collect::<Result<_, _>>()?,
+            Scope::Locations => find.location_roots(tab.base(), &self.engine.home)?,
             Scope::Selected => {
                 if let Some(archive) = tab.archive_selection() {
                     archive
@@ -333,6 +325,49 @@ impl App {
 }
 
 impl FindFiles {
+    fn reset_search(&mut self) {
+        self.options = Options::default();
+        self.scope = Scope::Locations;
+        self.locations.clone_from(&self.initial_location);
+        self.picked_locations.clear();
+        self.page = Page::Standard;
+        self.error.clear();
+        self.focus_name = true;
+    }
+
+    fn choose_directory(&mut self, path: PathBuf) {
+        if self.picked_locations.is_empty() && self.locations == self.initial_location {
+            self.locations.clear();
+        }
+        self.picked_locations.push(PickedLocation {
+            id: self.next_location_id,
+            text: path_label(&path),
+            native: Some(path),
+        });
+        self.next_location_id += 1;
+    }
+
+    fn location_roots(&self, base: &Path, home: &Path) -> Result<Vec<Hit>, String> {
+        if self.picked_locations.is_empty() && self.locations == self.initial_location {
+            return Ok(self.initial_roots.clone());
+        }
+        self.locations
+            .lines()
+            .map(|line| (line, None))
+            .chain(
+                self.picked_locations
+                    .iter()
+                    .map(|row| (row.text.as_str(), row.native.as_ref())),
+            )
+            .filter(|(text, _)| !text.trim().is_empty())
+            .map(|(text, native)| {
+                native
+                    .map_or_else(|| absolute_input(base, home, text), |path| Ok(path.clone()))
+                    .map(Hit::local)
+            })
+            .collect()
+    }
+
     fn accept_result(&mut self, result: SearchRun) {
         self.running = false;
         self.history.push(result);
@@ -388,6 +423,16 @@ impl FindFiles {
                     {
                         *action = Some(Action::ChooseDirectory);
                     }
+                });
+                self.picked_locations.retain_mut(|row| {
+                    ui.push_id(row.id, |ui| {
+                        ui.horizontal(|ui| {
+                            row.edit(ui);
+                            !icon_button(ui, Icon::Close, "Remove search location", true).clicked()
+                        })
+                        .inner
+                    })
+                    .inner
                 });
             }
             ui.horizontal_wrapped(|ui| {
@@ -791,6 +836,75 @@ fn combo<T: Copy + PartialEq>(ui: &mut Ui, id: &str, value: &mut T, choices: &[(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_search_restores_roots_after_picking_the_base_directory() {
+        let base = Path::new("/base");
+        let initial = path_label(base);
+        let roots = vec![Hit::local(base.join("selected"))];
+        let mut find = FindFiles {
+            locations: initial.clone(),
+            initial_location: initial,
+            initial_roots: roots.clone(),
+            ..FindFiles::default()
+        };
+        find.choose_directory(base.to_path_buf());
+        assert_eq!(
+            find.location_roots(base, base).unwrap(),
+            [Hit::local(base.into())]
+        );
+        find.reset_search();
+        assert_eq!(find.location_roots(base, base).unwrap(), roots);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_picked_location_with_the_same_label_uses_the_typed_path() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = Path::new("/base");
+        let picked = base.join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+        let typed = base.join("folder-�");
+        let other = base.join(std::ffi::OsStr::from_bytes(b"other-\xff"));
+        assert_eq!(path_label(&picked), path_label(&typed));
+        let mut find = FindFiles::default();
+        find.choose_directory(picked.clone());
+        find.choose_directory(other.clone());
+        assert_eq!(
+            find.location_roots(base, base).unwrap(),
+            [Hit::local(picked), Hit::local(other.clone())]
+        );
+
+        let ctx = egui::Context::default();
+        let row = &mut find.picked_locations[0];
+        let id = Id::unique(("picked-search-location", row.id));
+        ctx.run_ui(egui::RawInput::default(), |ui| row.edit(ui))
+            .textures_delta
+            .clear();
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let mut state = TextEdit::load_state(&ctx, id).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(row.text.chars().count()),
+            )));
+        state.store(&ctx, id);
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Paste(path_label(&typed))],
+                ..Default::default()
+            },
+            |ui| row.edit(ui),
+        )
+        .textures_delta
+        .clear();
+        assert_eq!(row.text, path_label(&typed));
+        assert_eq!(
+            find.location_roots(base, base).unwrap(),
+            [Hit::local(typed), Hit::local(other)]
+        );
+    }
 
     #[test]
     fn completed_search_invalidates_previous_replace_confirmation() {
