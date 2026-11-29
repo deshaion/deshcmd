@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use deshcmd_engine::{
     self as engine, ArchiveSource, Entry, Kind, Preview, Tab,
@@ -12,6 +12,7 @@ use eframe::egui::{self, ColorImage, TextureHandle, vec2};
 
 pub(crate) const QUICK_PIXELS: u32 = 720;
 pub(crate) const GALLERY_PIXELS: u32 = 176;
+const PREVIEW_CACHE_CAPACITY: usize = 150;
 const LOOKAHEAD: usize = 4;
 const LOOKBEHIND: usize = 2;
 const NEARBY_ROWS: usize = 48;
@@ -66,6 +67,8 @@ pub(crate) struct Previews {
     gallery_pool: Pool,
     focus: Option<Key>,
     focus_pending: bool,
+    focus_loading_since: Option<Instant>,
+    focus_completed_load: Option<Instant>,
     warm_pending: HashMap<Key, u64>,
     warm_rejected: HashSet<Key>,
     page_done: HashSet<Key>,
@@ -130,6 +133,8 @@ impl Previews {
             gallery_pool: Pool::new(1, 32, wake),
             focus: None,
             focus_pending: false,
+            focus_loading_since: None,
+            focus_completed_load: None,
             warm_pending: HashMap::new(),
             warm_rejected: HashSet::new(),
             page_done: HashSet::new(),
@@ -230,9 +235,11 @@ impl Previews {
     ) {
         let current = focused.map(|entry| Key::new(entry, QUICK_PIXELS));
         let focus = current.as_ref().filter(|_| open);
+        self.focus_completed_load = None;
         if self.focus.as_ref() != focus {
             self.focus_pool.retain(|_| false);
             self.focus_pending = false;
+            self.focus_loading_since = None;
             self.focus = focus.cloned();
         }
 
@@ -295,6 +302,7 @@ impl Previews {
         if let (Some(entry), Some(key)) = (focused, focus)
             && !self.cached.contains_key(key)
         {
+            self.focus_loading_since.get_or_insert_with(Instant::now);
             if let Some(index) = self.warm_cache.iter().position(|(cached, _)| cached == key) {
                 let (key, preview) = self.warm_cache.remove(index).unwrap();
                 self.warm_bytes -= payload_bytes(&preview);
@@ -321,6 +329,8 @@ impl Previews {
         if focus.is_some_and(|key| !self.cached.contains_key(key)) {
             return;
         }
+        // A large-text viewer can carry the elapsed decode time into its first read.
+        self.focus_completed_load = self.focus_loading_since.take();
         for (key, entry) in &warm {
             if !self.cached.contains_key(key)
                 && !self.warm_pending.contains_key(key)
@@ -380,6 +390,14 @@ impl Previews {
             }
             Some(preview)
         })
+    }
+
+    pub(crate) fn focus_started(&self) -> Option<Instant> {
+        self.focus_loading_since
+    }
+
+    pub(crate) fn take_focus_completed_load(&mut self) -> Option<Instant> {
+        self.focus_completed_load.take()
     }
 
     pub(crate) fn get(&mut self, entry: &Entry, size: u32) -> Option<&CachedPreview> {
@@ -445,9 +463,13 @@ impl Previews {
         };
         self.cached.insert(key.clone(), cached);
         self.order.push_back(key);
-        while self.order.len() > 150 {
+        while self.order.len() > PREVIEW_CACHE_CAPACITY {
             if let Some(old) = self.order.pop_front() {
                 self.cached.remove(&old);
+                if self.focus.as_ref() == Some(&old) {
+                    self.focus_completed_load = None;
+                    self.ctx.request_repaint();
+                }
             }
         }
     }

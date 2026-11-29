@@ -1,5 +1,6 @@
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use deshcmd_engine::{
     self as engine, Column, Command, Entry, Location, Pane, Select, Side, Tab, TabLock, View,
@@ -11,6 +12,7 @@ use egui::{
 
 use crate::dialogs::{self, Tool};
 use crate::folder_sizes::FolderSizes;
+use crate::loading::{pending_since, spinner_ready};
 use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews, QUICK_PIXELS};
 use crate::text_preview::LargeTextView;
 use crate::{Action, child, path_label, theme::*};
@@ -33,6 +35,8 @@ pub(crate) struct PanelUi {
     large_text: Option<LargeTextView>,
     preview_page: Option<(u64, u64, Range<usize>)>,
     folder_sizes: FolderSizes,
+    listing_pending: Option<((u64, u64), Instant)>,
+    navigation_pending: Option<((u64, u64), Instant)>,
 }
 pub(crate) struct PaneScreen<'a> {
     pub pane: &'a Pane,
@@ -124,6 +128,15 @@ impl PanelUi {
             pending_jobs,
         } = screen;
         let tab = pane.tab();
+        let listing_started = pending_since(
+            &mut self.listing_pending,
+            (tab.listing_pending() || tab.incomplete_listing() || tab.refreshing())
+                .then(|| (tab.id, tab.listing_generation())),
+        );
+        let navigation_started = pending_since(
+            &mut self.navigation_pending,
+            tab.pending_navigation().map(|_| tab.navigation_stamp()),
+        );
         root.painter().rect(
             rect,
             10.,
@@ -289,6 +302,11 @@ impl PanelUi {
                 actions,
             ),
         };
+        let listing_spinner =
+            listing_started.is_some_and(|started| spinner_ready(root.ctx(), started));
+        if tab.visible_count() == 0 {
+            empty(&mut contents, tab, side, listing_spinner, actions);
+        }
         let page = (tab.id, tab.listing_generation(), page);
         if self.preview_page.as_ref() != Some(&page) {
             self.preview_page = Some(page);
@@ -320,7 +338,17 @@ impl PanelUi {
                 pos2(rect.left() + 1., body_bottom),
                 rect.right_bottom() - vec2(1., 1.),
             );
-            panel_status(root, footer, side, tab, space, self.folder_sizes.footer());
+            let navigation_spinner =
+                navigation_started.is_some_and(|started| spinner_ready(root.ctx(), started));
+            panel_status(
+                root,
+                footer,
+                side,
+                tab,
+                space,
+                self.folder_sizes.footer(),
+                (navigation_spinner, listing_spinner),
+            );
         }
     }
 
@@ -1040,7 +1068,6 @@ fn rows(
         }
     }
     if tab.visible_count() == 0 {
-        empty(ui, tab, side, actions);
         return 0..0;
     }
     let h = if details { 36. } else { 29. };
@@ -1274,7 +1301,6 @@ fn gallery(
     actions: &mut Vec<Action>,
 ) -> Range<usize> {
     if tab.visible_count() == 0 {
-        empty(ui, tab, side, actions);
         return 0..0;
     }
     let outer_width = ui.available_width();
@@ -1365,7 +1391,7 @@ fn gallery(
     output.inner.start * columns..(output.inner.end * columns).min(tab.visible_count())
 }
 
-fn empty(ui: &mut Ui, tab: &Tab, side: Side, actions: &mut Vec<Action>) {
+fn empty(ui: &mut Ui, tab: &Tab, side: Side, listing_spinner: bool, actions: &mut Vec<Action>) {
     let in_archive = matches!(tab.location(), Location::Archive { .. });
     let error_title = if tab.archive_locked {
         "Archive locked"
@@ -1447,7 +1473,9 @@ fn empty(ui: &mut Ui, tab: &Tab, side: Side, actions: &mut Vec<Action>) {
                 buttons(ui);
             }
         } else if tab.incomplete_listing() || tab.listing_pending() && tab.entry_count() == 0 {
-            ui.spinner();
+            if listing_spinner {
+                ui.spinner();
+            }
             ui.label(label("Loading files…", 13., SUB));
         } else {
             let (rect, _) = ui.allocate_exact_size(vec2(40., 38.), Sense::hover());
@@ -1618,6 +1646,7 @@ fn panel_status(
     tab: &Tab,
     space: Option<(u64, u64)>,
     size: Option<&str>,
+    (navigation_spinner, listing_spinner): (bool, bool),
 ) {
     root.painter()
         .hline(rect.x_range(), rect.top(), Stroke::new(1., LINE));
@@ -1628,19 +1657,22 @@ fn panel_status(
         Layout::left_to_right(Align::Center),
     );
     if let Some(path) = tab.pending_navigation() {
-        ui.spinner();
+        if navigation_spinner {
+            ui.spinner();
+        }
         ui.add(egui::Label::new(label("Opening…", 11., ACCENT)).truncate())
             .on_hover_text(path_label(path));
     }
     let shown = tab.visible_count();
-    if tab.provisional() {
+    if listing_spinner
+        && (tab.provisional() || tab.refreshing() || tab.listing_pending() && shown != 0)
+    {
         ui.spinner();
+    }
+    if tab.provisional() {
         ui.label(mono(format!("{shown} shown · loading…"), 11., ACCENT));
     } else if tab.refreshing() {
-        ui.spinner();
         ui.add(egui::Label::new(label("Refreshing…", 11., ACCENT)).truncate());
-    } else if tab.listing_pending() && shown != 0 {
-        ui.spinner();
     }
     let mut title = if tab.marked_count() > 0 {
         format!("{} selected", tab.marked_count())
@@ -1736,6 +1768,7 @@ fn show_preview(
             actions.push(Action::Tool(source, Tool::Statistics));
         }
     } else {
+        let preview_started = previews.focus_started();
         match previews.get(entry, QUICK_PIXELS) {
             Some(CachedPreview::Image(texture, size)) => {
                 let bounds = ui.available_size() - vec2(4., 10.);
@@ -1747,8 +1780,13 @@ fn show_preview(
             Some(CachedPreview::Text(_))
                 if entry.archive.is_none() && entry.size > engine::TEXT_PREVIEW_BYTES =>
             {
-                let view =
-                    large_text.get_or_insert_with(|| LargeTextView::new(entry, ui.ctx().clone()));
+                let view = large_text.get_or_insert_with(|| {
+                    LargeTextView::new(
+                        entry,
+                        ui.ctx().clone(),
+                        previews.take_focus_completed_load(),
+                    )
+                });
                 view.show(&mut ui);
             }
             Some(CachedPreview::Text(text)) => {
@@ -1768,7 +1806,9 @@ fn show_preview(
                 }
             }
             None => {
-                ui.spinner();
+                if preview_started.is_some_and(|started| spinner_ready(ui.ctx(), started)) {
+                    ui.spinner();
+                }
             }
         }
     }

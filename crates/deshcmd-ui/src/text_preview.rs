@@ -1,12 +1,12 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use deshcmd_engine::{Entry, TextPreviewReader, TextPreviewWindow, read_pool::Cancellation};
 use eframe::egui::{self, FontId, Rect, Sense, Ui, pos2, vec2};
 
-use crate::{child, theme::*};
+use crate::{child, loading::spinner_ready, theme::*};
 
 const FONT_SIZE: f32 = 12.;
 
@@ -17,7 +17,8 @@ pub(crate) struct LargeTextView {
     requests: mpsc::Sender<u64>,
     cancel: Cancellation,
     results: mpsc::Receiver<io::Result<TextPreviewWindow>>,
-    loading: bool,
+    initial_started: Option<Instant>,
+    loading_since: Option<Instant>,
     requested: Option<u64>,
     failed: bool,
     window: Option<TextPreviewWindow>,
@@ -33,7 +34,7 @@ impl Drop for LargeTextView {
 }
 
 impl LargeTextView {
-    pub fn new(entry: &Entry, ctx: egui::Context) -> Self {
+    pub fn new(entry: &Entry, ctx: egui::Context, initial_started: Option<Instant>) -> Self {
         let (requests, read) = mpsc::channel();
         let (write, results) = mpsc::channel();
         let path = entry.path.clone();
@@ -73,7 +74,8 @@ impl LargeTextView {
             requests,
             cancel,
             results,
-            loading: false,
+            initial_started,
+            loading_since: None,
             requested: None,
             failed: false,
             window: None,
@@ -89,22 +91,22 @@ impl LargeTextView {
 
     fn request_window(&mut self, offset: u64) {
         let block = TextPreviewReader::block(offset);
-        if !self.loading && self.requested != Some(block) {
+        if self.loading_since.is_none() && self.requested != Some(block) {
             if self.requests.send(block).is_err() {
                 self.failed = true;
                 return;
             }
             self.requested = Some(block);
-            self.loading = true;
+            self.loading_since = Some(self.initial_started.take().unwrap_or_else(Instant::now));
         }
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
-        if self.loading {
+        if self.loading_since.is_some() {
             match self.results.try_recv() {
                 Ok(Ok(window)) => {
                     self.window = Some(window);
-                    self.loading = false;
+                    self.loading_since = None;
                 }
                 Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => self.failed = true,
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -186,7 +188,10 @@ impl LargeTextView {
                             .selectable(true),
                     );
                 });
-        } else {
+        } else if self
+            .loading_since
+            .is_some_and(|started| spinner_ready(ui.ctx(), started))
+        {
             contents.spinner();
         }
     }

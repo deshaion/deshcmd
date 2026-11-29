@@ -2,6 +2,7 @@ mod about;
 mod dialogs;
 mod find_files;
 mod folder_sizes;
+mod loading;
 mod panes;
 mod previews;
 mod probes;
