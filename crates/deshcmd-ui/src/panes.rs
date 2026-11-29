@@ -19,6 +19,15 @@ use crate::{Action, child, path_label, theme::*};
 
 // Tabs, navigation, and room for the details header and one row.
 pub(crate) const MIN_HEIGHT: f32 = 142.;
+const FILTER_HEIGHT: f32 = 37.;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FilterPanelState {
+    #[default]
+    Hidden,
+    Temporary,
+    Persistent,
+}
 
 #[derive(Default)]
 pub(crate) struct PanelUi {
@@ -27,7 +36,7 @@ pub(crate) struct PanelUi {
     path_draft: String,
     filter: String,
     last_filter: String,
-    filter_visibility: Option<bool>,
+    pub(crate) filter_panel: FilterPanelState,
     request_filter: bool,
     editing_path: bool,
     request_path: bool,
@@ -46,7 +55,6 @@ pub(crate) struct PaneScreen<'a> {
     pub space: Option<(u64, u64)>,
     pub columns: &'a [Column],
     pub show_modified_time: bool,
-    pub show_inline_filter: bool,
     pub double_click_new_tab: bool,
     pub show_file_tooltips: bool,
     pub reveal_cursor: bool,
@@ -73,18 +81,23 @@ impl PanelUi {
     pub fn focus_filter(&mut self) {
         self.editing_path = false;
         self.request_path = false;
-        self.filter_visibility = Some(true);
+        if self.filter_panel == FilterPanelState::Hidden {
+            self.filter_panel = FilterPanelState::Temporary;
+        }
         self.request_filter = true;
     }
 
-    pub fn reset_filter_visibility(&mut self) {
-        self.filter_visibility = None;
-        self.request_filter = false;
+    pub fn min_height(&self) -> f32 {
+        if self.filter_panel == FilterPanelState::Hidden {
+            MIN_HEIGHT
+        } else {
+            MIN_HEIGHT + FILTER_HEIGHT
+        }
     }
 
     pub fn close_filter(&mut self) {
         self.filter.clear();
-        self.filter_visibility = Some(false);
+        self.filter_panel = FilterPanelState::Hidden;
         self.request_filter = false;
     }
 
@@ -119,7 +132,6 @@ impl PanelUi {
             space,
             columns,
             show_modified_time,
-            show_inline_filter,
             double_click_new_tab,
             show_file_tooltips,
             reveal_cursor,
@@ -192,7 +204,6 @@ impl PanelUi {
             self.last_filter.clone_from(&tab.filter().text);
             self.filter.clone_from(&self.last_filter);
         }
-        let short = rect.height() < 225.;
         let tabs = Rect::from_min_max(
             rect.min + vec2(9., 5.),
             pos2(rect.right() - 8., rect.top() + 38.),
@@ -212,19 +223,16 @@ impl PanelUi {
         );
         self.navigation(root, nav, tab, side, home, actions);
         let mut body_top = nav.bottom() + 4.;
-        if self
-            .filter_visibility
-            .unwrap_or(show_inline_filter && !short)
-        {
+        if self.filter_panel != FilterPanelState::Hidden {
             let tools = Rect::from_min_max(
                 pos2(rect.left() + 12., body_top),
-                pos2(rect.right() - 11., body_top + 33.),
+                pos2(rect.right() - 11., body_top + FILTER_HEIGHT - 4.),
             );
             self.tools(root, tools, tab, side, actions);
             body_top = tools.bottom() + 4.;
         }
         let footer_height = 31.;
-        let show_status = rect.height() >= MIN_HEIGHT + footer_height;
+        let show_status = rect.height() >= self.min_height() + footer_height;
         let body_bottom = if show_status {
             rect.bottom() - footer_height
         } else {
@@ -845,14 +853,13 @@ impl PanelUi {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 1.;
-            if icon_button(ui, Icon::Close, "Close inline filter (Esc)", true).clicked() {
-                self.close_filter();
-                ui.memory_mut(|memory| memory.surrender_focus(filter_id(side)));
-                ui.ctx().request_repaint();
-                actions.push(Action::Command(Command::Filter(
-                    side,
-                    engine::MatchOptions::filename(""),
-                )));
+            let close_label = if self.filter_panel == FilterPanelState::Temporary {
+                "Close filter (Esc)"
+            } else {
+                "Close filter"
+            };
+            if icon_button(ui, Icon::Close, close_label, true).clicked() {
+                actions.push(Action::CloseFilter(side));
             }
             for (icon, title, view) in [
                 (Icon::Grid, "Gallery", View::Gallery),

@@ -66,7 +66,7 @@ impl Page {
 pub(crate) struct Preferences {
     workspace: Settings,
     directory_tree: bool,
-    show_inline_filter: bool,
+    persistent_inline_filters: [bool; 2],
     show_places: bool,
     show_bottom_bar: bool,
     ui_font: UiFont,
@@ -153,7 +153,15 @@ impl Preferences {
                     self.workspace.split = split / 100.;
                 }
                 ui.checkbox(&mut self.directory_tree, "Show the directory tree");
-                ui.checkbox(&mut self.show_inline_filter, "Show the inline filter");
+                for side in Side::ALL {
+                    ui.checkbox(
+                        &mut self.persistent_inline_filters[side.index()],
+                        format!(
+                            "Show the inline filter in the {} panel",
+                            side.label().to_lowercase()
+                        ),
+                    );
+                }
                 ui.checkbox(&mut self.show_places, "Show the Places sidebar");
                 ui.checkbox(&mut self.show_bottom_bar, "Show the bottom bar");
             }
@@ -247,7 +255,7 @@ impl App {
         self.preferences = Some(Preferences {
             workspace: self.engine.settings.clone(),
             directory_tree: self.interface.tree,
-            show_inline_filter: self.interface.show_inline_filter,
+            persistent_inline_filters: self.persistent_inline_filters(),
             show_places: self.interface.show_places,
             show_bottom_bar: self.interface.show_bottom_bar,
             ui_font: self.interface.ui_font,
@@ -363,9 +371,13 @@ impl App {
             .alternate_columns
             .clone_from(&draft.alternate_columns);
         self.interface.tree = preferences.directory_tree;
-        self.interface.show_inline_filter = preferences.show_inline_filter;
-        for pane in &mut self.interface.panes {
-            pane.reset_filter_visibility();
+        for side in Side::ALL {
+            let pane = &mut self.interface.panes[side.index()];
+            if preferences.persistent_inline_filters[side.index()] {
+                pane.filter_panel = crate::panes::FilterPanelState::Persistent;
+            } else if pane.filter_panel == crate::panes::FilterPanelState::Persistent {
+                self.close_inline_filter(side);
+            }
         }
         self.interface.show_places = preferences.show_places;
         self.interface.show_bottom_bar = preferences.show_bottom_bar;

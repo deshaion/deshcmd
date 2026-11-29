@@ -60,7 +60,7 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
     draft.workspace.split = 0.6;
     draft.directory_tree = true;
     draft.show_places = true;
-    draft.show_inline_filter = true;
+    draft.persistent_inline_filters = [true; 2];
     for pane in &mut app.interface.panes {
         pane.close_filter();
     }
@@ -72,7 +72,8 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
     crate::tests::settle(&mut app);
     assert!(app.engine.settings.stacked);
     assert_eq!(app.engine.settings.split, 0.6);
-    assert!(app.interface.tree && app.interface.show_places && app.interface.show_inline_filter);
+    assert!(app.interface.tree && app.interface.show_places);
+    assert_eq!(app.persistent_inline_filters(), [true; 2]);
     assert!(!app.interface.show_bottom_bar);
     assert_eq!(app.interface.alternate_columns, [true, false]);
     assert!(app.interface.ui_font == UiFont::DejaVuSansMono);

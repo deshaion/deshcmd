@@ -3,6 +3,8 @@ use eframe::App as _;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+mod filter_panel;
+
 #[derive(Default)]
 pub(super) struct DesktopState {
     supports_updates: bool,
@@ -390,7 +392,7 @@ fn panel_navigation_and_preview_shortcuts() {
     let ctrl = egui::Modifiers::CTRL;
     let alt = egui::Modifiers::ALT;
 
-    app.interface.show_inline_filter = false;
+    app.interface.panes[side.index()].filter_panel = FilterPanelState::Hidden;
     press(&mut app, &mut frame, Key::F, ctrl);
     draw(&mut app, &mut frame, Vec::new());
     assert!(app.dialog.is_none());
@@ -613,8 +615,9 @@ fn panel_navigation_and_preview_shortcuts() {
     assert!(launches.try_recv().is_err());
     press(&mut app, &mut frame, Key::ArrowUp, plain);
 
-    ctx.memory_mut(|memory| memory.request_focus(panes::filter_id(side)));
+    press(&mut app, &mut frame, Key::F, ctrl);
     draw(&mut app, &mut frame, vec![]);
+    assert!(ctx.memory(|memory| memory.has_focus(panes::filter_id(side))));
     press(&mut app, &mut frame, Key::ArrowLeft, plain);
     press(&mut app, &mut frame, Key::ArrowDown, plain);
     assert_eq!(app.engine.tab(side).base(), source);
@@ -938,7 +941,7 @@ fn app_storage_restores_workspace_and_independent_display_preferences() {
     app.engine.settings.stacked = true;
     app.interface.tree = true;
     app.interface.alternate_columns = [true, false];
-    app.interface.show_inline_filter = false;
+    app.interface.panes[Side::Right.index()].filter_panel = FilterPanelState::Hidden;
     app.interface.show_places = false;
     app.interface.show_bottom_bar = false;
     app.interface.ui_font = theme::UiFont::DejaVuSansMono;
@@ -961,7 +964,7 @@ fn app_storage_restores_workspace_and_independent_display_preferences() {
     assert_eq!(restored.engine.tab(Side::Right).title(), "Saved tab");
     assert!(restored.interface.tree);
     assert_eq!(restored.interface.alternate_columns, [true, false]);
-    assert!(!restored.interface.show_inline_filter);
+    assert_eq!(restored.persistent_inline_filters(), [true, false]);
     assert!(!restored.interface.show_places);
     assert!(!restored.interface.show_bottom_bar);
     assert!(restored.interface.ui_font == theme::UiFont::DejaVuSansMono);

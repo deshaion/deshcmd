@@ -25,7 +25,7 @@ use egui::{Align, Id, Key, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
 use dialogs::{Dialog, Tool};
 use engine::path_label;
-use panes::PanelUi;
+use panes::{FilterPanelState, PanelUi};
 use previews::Previews;
 use theme::*;
 pub use updates::{DesktopUpdate, UpdateCheck};
@@ -113,6 +113,7 @@ enum Action {
     },
     Path(Side, PathBuf),
     ToggleQuick(Side),
+    CloseFilter(Side),
     ShowQueue,
     ClipboardText(String),
     Eject(PathBuf),
@@ -131,7 +132,6 @@ struct Interface {
     panes: [PanelUi; 2],
     queue: bool,
     tree: bool,
-    show_inline_filter: bool,
     show_places: bool,
     show_bottom_bar: bool,
     ui_font: UiFont,
@@ -200,6 +200,21 @@ impl App {
             .storage
             .and_then(|storage| eframe::get_value(storage, "panel_display"))
             .unwrap_or_default();
+        let persistent_filters: [bool; 2] = context
+            .storage
+            .and_then(|storage| {
+                eframe::get_value(storage, "persistent_inline_filters").or_else(|| {
+                    eframe::get_value(storage, "show_inline_filter").map(|visible| [visible; 2])
+                })
+            })
+            .unwrap_or([true; 2]);
+        let panes = persistent_filters.map(|visible| {
+            let mut pane = PanelUi::default();
+            if visible {
+                pane.filter_panel = FilterPanelState::Persistent;
+            }
+            pane
+        });
         let settings = if fresh {
             Settings::default()
         } else {
@@ -224,10 +239,7 @@ impl App {
                 tree,
                 alternate_columns,
                 ui_font,
-                show_inline_filter: context
-                    .storage
-                    .and_then(|storage| eframe::get_value(storage, "show_inline_filter"))
-                    .unwrap_or(true),
+                panes,
                 show_places: context
                     .storage
                     .and_then(|storage| eframe::get_value(storage, "show_places"))
@@ -405,6 +417,12 @@ impl App {
                     Some(side)
                 }
             }
+            Action::CloseFilter(side) => {
+                self.close_inline_filter(side);
+                ctx.memory_mut(|memory| memory.stop_text_input());
+                self.engine.dispatch(Command::Focus(side));
+                ctx.request_repaint();
+            }
             Action::ClipboardText(text) => {
                 if text.is_empty() {
                     self.notice("There are no items to copy");
@@ -428,6 +446,18 @@ impl App {
                 }
             }
         }
+    }
+
+    fn persistent_inline_filters(&self) -> [bool; 2] {
+        Side::ALL.map(|side| {
+            self.interface.panes[side.index()].filter_panel == FilterPanelState::Persistent
+        })
+    }
+
+    fn close_inline_filter(&mut self, side: Side) {
+        self.interface.panes[side.index()].close_filter();
+        self.engine
+            .dispatch(Command::Filter(side, engine::MatchOptions::filename("")));
     }
 
     fn notice(&mut self, message: impl Into<String>) {
@@ -605,6 +635,20 @@ impl App {
         }
         if ui.button("Quick View · F3").clicked() {
             actions.push(Action::ToggleQuick(side));
+            ui.close();
+        }
+        let pane = &mut self.interface.panes[side.index()];
+        let covered = self.interface.quick == Some(side.other());
+        let visible = pane.filter_panel != FilterPanelState::Hidden && !covered;
+        if ui.selectable_label(visible, "Inline filter").clicked() {
+            if visible {
+                actions.push(Action::CloseFilter(side));
+            } else {
+                if covered {
+                    self.interface.quick = None;
+                }
+                pane.filter_panel = FilterPanelState::Persistent;
+            }
             ui.close();
         }
         if ui
@@ -1182,14 +1226,40 @@ impl App {
             self.interface.panes[side.index()].focus_filter();
             return;
         }
-        if ctx.memory(|memory| memory.has_focus(panes::filter_id(side))) && just(Key::Escape) {
-            self.interface.panes[side.index()].close_filter();
-            ctx.memory_mut(|memory| memory.surrender_focus(panes::filter_id(side)));
-            actions.push(Action::Command(Command::Filter(
-                side,
-                engine::MatchOptions::filename(""),
-            )));
-            return;
+        if ctx.input(|input| input.key_pressed(Key::Escape)) {
+            let (filter_input, path_input) = ctx.memory(|memory| {
+                // egui releases focus on Escape before app keyboard handling runs.
+                let was_focused = |id| memory.has_focus(id) || memory.had_focus_last_frame(id);
+                (
+                    Side::ALL
+                        .into_iter()
+                        .find(|&side| was_focused(panes::filter_id(side))),
+                    Side::ALL
+                        .into_iter()
+                        .any(|side| was_focused(panes::path_id(side))),
+                )
+            });
+            let temporary_list = !editing
+                && !path_input
+                && self.interface.quick != Some(side.other())
+                && self.interface.panes[side.index()].filter_panel == FilterPanelState::Temporary;
+            if let Some(target) = filter_input.or(temporary_list.then_some(side))
+                && exact(egui::Modifiers::NONE, Key::Escape)
+            {
+                if self.interface.panes[target.index()].filter_panel == FilterPanelState::Temporary
+                {
+                    if filter_input.is_none()
+                        && self.engine.tab(side).pending_navigation().is_some()
+                    {
+                        actions.push(Action::Command(Command::CancelNavigation(side)));
+                    }
+                    actions.push(Action::CloseFilter(target));
+                } else {
+                    ctx.memory_mut(|memory| memory.surrender_focus(panes::filter_id(target)));
+                    actions.push(Action::Command(Command::Focus(target)));
+                }
+                return;
+            }
         }
         if editing {
             return;
@@ -1480,7 +1550,14 @@ impl App {
         );
         let queue_gap = 11.;
         let min_queue_height = 61. + queue_gap;
-        let min_stacked_height = 2. * panes::MIN_HEIGHT + gap;
+        let [left_min, right_min] = Side::ALL.map(|side| {
+            if self.interface.quick == Some(side.other()) {
+                panes::MIN_HEIGHT
+            } else {
+                self.interface.panes[side.index()].min_height()
+            }
+        });
+        let min_stacked_height = left_min + right_min + gap;
         let queue_space = if self.interface.queue {
             min_queue_height
         } else {
@@ -1493,7 +1570,7 @@ impl App {
             let pane_space = if stacked {
                 min_stacked_height
             } else {
-                panes::MIN_HEIGHT
+                left_min.max(right_min)
             };
             preferred.min((workspace.height() - pane_space).max(0.))
         } else {
@@ -1511,9 +1588,7 @@ impl App {
         let ratio = self.engine.settings.split.clamp(0.25, 0.75);
         let (panel1, divider, panel2) = if stacked {
             let pane_height = (body.height() - gap).max(0.);
-            let min_height = panes::MIN_HEIGHT.min(pane_height / 2.);
-            let split =
-                body.top() + (pane_height * ratio).clamp(min_height, pane_height - min_height);
+            let split = body.top() + (pane_height * ratio).clamp(left_min, pane_height - right_min);
             (
                 Rect::from_min_max(body.min, pos2(body.right(), split)),
                 Rect::from_min_max(pos2(body.left(), split), pos2(body.right(), split + gap)),
@@ -1607,7 +1682,6 @@ impl App {
                 space,
                 columns: column_set,
                 show_modified_time: self.engine.settings.show_modified_time,
-                show_inline_filter: self.interface.show_inline_filter,
                 double_click_new_tab: self.engine.settings.double_click_new_tab,
                 show_file_tooltips: !self.interface.hide_file_tooltips,
                 reveal_cursor: self.interface.focus_scroll == Some(side) || cursor_restored,
@@ -1842,8 +1916,8 @@ impl eframe::App for App {
         eframe::set_value(storage, "find_templates", &self.find_files.templates);
         eframe::set_value(
             storage,
-            "show_inline_filter",
-            &self.interface.show_inline_filter,
+            "persistent_inline_filters",
+            &self.persistent_inline_filters(),
         );
         eframe::set_value(storage, "show_places", &self.interface.show_places);
         eframe::set_value(storage, "show_bottom_bar", &self.interface.show_bottom_bar);
