@@ -1,5 +1,7 @@
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+#[cfg(not(target_os = "macos"))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,9 +12,15 @@ use semver::Version;
 use serde::Deserialize;
 use tempfile::TempDir;
 
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod bundle_archive;
+#[cfg(target_os = "macos")]
+mod macos;
+
 const RELEASES: &str = "https://github.com/deshaion/deshcmd/releases";
 const STAGE_PREFIX: &str = ".deshcmd-update-";
 const STAGE_RANDOM_LEN: usize = 12;
+#[cfg(not(target_os = "macos"))]
 const HELPER: &str = if cfg!(windows) {
     "deshcmd-updater.exe"
 } else {
@@ -20,6 +28,7 @@ const HELPER: &str = if cfg!(windows) {
 };
 const MANIFEST: &str = "latest.json";
 const SIGNATURE: &str = "latest.json.sig";
+#[cfg(not(target_os = "macos"))]
 const STAGED_BACKUP: &str = "backup";
 const LIMIT: u64 = 256 * 1024 * 1024;
 
@@ -53,8 +62,8 @@ fn platform_asset() -> Option<&'static str> {
         ("linux", "x86_64") => Some("deshcmd-linux-x86_64.tar.gz"),
         ("linux", "aarch64") => Some("deshcmd-linux-aarch64.tar.gz"),
         ("windows", "x86_64") => Some("deshcmd-windows-x86_64.zip"),
-        ("macos", "aarch64") => Some("deshcmd-macos-aarch64.tar.gz"),
-        ("macos", "x86_64") => Some("deshcmd-macos-x86_64.tar.gz"),
+        ("macos", "aarch64") => Some("deshcmd-macos-aarch64-app.tar.gz"),
+        ("macos", "x86_64") => Some("deshcmd-macos-x86_64-app.tar.gz"),
         _ => None,
     }
 }
@@ -81,11 +90,20 @@ fn install_target() -> Result<PathBuf> {
     if platform_asset().is_none() || public_key().is_err() || managed_environment() {
         return Err("Standalone updates are unavailable in this installation".into());
     }
-    let target = fs::canonicalize(std::env::current_exe()?)?;
+    let executable = fs::canonicalize(std::env::current_exe()?)?;
+    #[cfg(target_os = "macos")]
+    let target = macos::bundle_for_executable(&executable)?;
+    #[cfg(not(target_os = "macos"))]
+    let target = executable;
+    let managed_path = if cfg!(target_os = "macos") {
+        target.parent().unwrap_or(&target)
+    } else {
+        &target
+    };
     if ["/bin", "/usr/bin", "/nix/store", "/gnu/store"]
         .iter()
         .any(|root| target.starts_with(root))
-        || target.ancestors().any(|path| {
+        || managed_path.ancestors().any(|path| {
             path.extension().is_some_and(|ext| ext == "app")
                 || path
                     .file_name()
@@ -95,10 +113,15 @@ fn install_target() -> Result<PathBuf> {
                     })
         })
     {
-        return Err("Standalone updates require an extracted executable".into());
+        return Err(if cfg!(target_os = "macos") {
+            "Install DeshCmd.app in Applications or another writable folder to update it"
+        } else {
+            "Standalone updates require an extracted executable"
+        }
+        .into());
     }
     if fs::metadata(&target)?.permissions().readonly() {
-        return Err("The DeshCmd executable is read-only".into());
+        return Err("The DeshCmd installation is read-only".into());
     }
     Ok(target)
 }
@@ -178,6 +201,7 @@ fn verify_hash(file: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn extract(archive: File, output: &mut File) -> Result<()> {
     #[cfg(not(windows))]
     {
@@ -214,6 +238,7 @@ fn extract(archive: File, output: &mut File) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn copy_executable(input: &mut impl Read, output: &mut File) -> Result<()> {
     let size = io::copy(&mut input.take(LIMIT + 1), output)?;
     if size == 0 || size > LIMIT {
@@ -230,6 +255,9 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn schedule_install(self) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let helper = macos::helper_executable(self.stage.path());
+        #[cfg(not(target_os = "macos"))]
         let helper = self.stage.path().join(HELPER);
         Command::new(helper)
             .arg("--install-update")
@@ -241,6 +269,7 @@ impl Prepared {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn running_image() -> io::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     return Ok(PathBuf::from("/proc/self/exe"));
@@ -284,23 +313,34 @@ pub fn prepare() -> Result<Option<Prepared>> {
     let stage = tempfile::Builder::new()
         .prefix(STAGE_PREFIX)
         .rand_bytes(STAGE_RANDOM_LEN)
-        .tempdir_in(parent)?;
+        .tempdir_in(parent);
+    #[cfg(target_os = "macos")]
+    let stage = stage.map_err(|error| {
+        format!("Could not stage the DeshCmd update in {}. Install DeshCmd.app in Applications or another writable folder and try again. {error}", parent.display())
+    })?;
+    #[cfg(not(target_os = "macos"))]
+    let stage = stage?;
     let archive = stage.path().join(&asset.name);
     let url = format!("{RELEASES}/download/{}/{}", update.tag, asset.name);
     if download(&agent, &url, asset.size, &mut File::create(&archive)?)? != asset.size {
         return Err("Incomplete DeshCmd update download".into());
     }
     verify_hash(&archive, &asset.sha256)?;
-    let executable = stage.path().join("replacement");
-    let mut output = File::create(&executable)?;
-    extract(File::open(&archive)?, &mut output)?;
-    set_executable_permissions(&target, &output)?;
-    output.sync_all()?;
-    verify_hash(&executable, &asset.executable_sha256)?;
-    fs::remove_file(archive)?;
     fs::write(stage.path().join(MANIFEST), bytes)?;
     fs::write(stage.path().join(SIGNATURE), sig)?;
-    fs::copy(running_image()?, stage.path().join(HELPER))?;
+    #[cfg(target_os = "macos")]
+    macos::copy_helper(&target, stage.path())?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let executable = stage.path().join("replacement");
+        let mut output = File::create(&executable)?;
+        extract(File::open(&archive)?, &mut output)?;
+        set_executable_permissions(&target, &output)?;
+        output.sync_all()?;
+        verify_hash(&executable, &asset.executable_sha256)?;
+        fs::remove_file(archive)?;
+        fs::copy(running_image()?, stage.path().join(HELPER))?;
+    }
     Ok(Some(Prepared {
         version: update.version,
         target,
@@ -308,6 +348,7 @@ pub fn prepare() -> Result<Option<Prepared>> {
     }))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn set_executable_permissions(target: &Path, output: &File) -> io::Result<()> {
     let permissions = fs::metadata(target)?.permissions();
     #[cfg(unix)]
@@ -325,6 +366,14 @@ pub fn install_cli(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         return Err("Unexpected updater arguments".into());
     }
     let helper = fs::canonicalize(std::env::current_exe()?)?;
+    #[cfg(target_os = "macos")]
+    return macos::install(target, pid, &helper);
+    #[cfg(not(target_os = "macos"))]
+    install_executable(&target, pid, &helper)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_executable(target: &Path, pid: u32, helper: &Path) -> Result<()> {
     let stage = helper.parent().ok_or("Missing update staging folder")?;
     if helper.file_name().is_none_or(|name| name != HELPER)
         || stage
@@ -332,21 +381,31 @@ pub fn install_cli(mut args: impl Iterator<Item = OsString>) -> Result<()> {
             .and_then(|name| name.to_str())
             .is_none_or(|name| !is_stage_name(name))
         || stage.parent() != target.parent()
-        || fs::canonicalize(&target)? != target
+        || fs::canonicalize(target)? != target
     {
         return Err("Invalid update staging folder or destination".into());
     }
 
     wait_for_parent(pid)?;
-    let result = public_key().and_then(|key| replace_and_restart(&target, stage, &helper, &key));
+    let result = public_key().and_then(|key| replace_and_restart(target, stage, helper, &key));
     if let Err(error) = result {
         let message = format!("Could not install the DeshCmd update. {error}");
-        let _ = restart(&target, stage, Some(&message));
+        let _ = restart(target, stage, Some(&message));
         return Err(message.into());
     }
     Ok(())
 }
 
+fn staged_update(stage: &Path, key: &[u8; 32]) -> Result<VerifiedUpdate> {
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let name = platform_asset().ok_or("Unsupported update platform")?;
+    let manifest = fs::read(stage.join(MANIFEST))?;
+    let sig = fs::read(stage.join(SIGNATURE))?;
+    authenticate(&manifest, &sig, key, &current, name)?
+        .ok_or_else(|| "The staged update is not newer than the installed version".into())
+}
+
+#[cfg(not(target_os = "macos"))]
 fn replace_and_restart(target: &Path, stage: &Path, helper: &Path, key: &[u8; 32]) -> Result<()> {
     let lock = OpenOptions::new()
         .read(true)
@@ -358,13 +417,7 @@ fn replace_and_restart(target: &Path, stage: &Path, helper: &Path, key: &[u8; 32
     if sha256(File::open(target)?)?.as_ref() != sha256(File::open(helper)?)?.as_ref() {
         return Err("The installed DeshCmd executable changed before replacement".into());
     }
-    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-    let name = platform_asset().ok_or("Unsupported update platform")?;
-    let manifest = fs::read(stage.join(MANIFEST))?;
-    let sig = fs::read(stage.join(SIGNATURE))?;
-    let Some(update) = authenticate(&manifest, &sig, key, &current, name)? else {
-        return Err("The staged update is not newer than the installed version".into());
-    };
+    let update = staged_update(stage, key)?;
     let replacement = stage.join("replacement");
     verify_hash(&replacement, &update.asset.executable_sha256)?;
 
@@ -410,6 +463,7 @@ fn replace_and_restart(target: &Path, stage: &Path, helper: &Path, key: &[u8; 32
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn restart(target: &Path, stage: &Path, error: Option<&str>) -> io::Result<()> {
     let mut command = Command::new(target);
     command
@@ -430,11 +484,24 @@ pub fn finish(mut args: impl Iterator<Item = OsString>) -> Result<Option<String>
         .filter(|name| is_stage_name(name))
         .ok_or("Invalid update staging folder")?;
     let pid = parse_pid(args.next())?;
-    let mut message = args.next().map(|text| text.to_string_lossy().into_owned());
+    let message = args.next().map(|text| text.to_string_lossy().into_owned());
     if args.next().is_some() {
         return Err("Unexpected updater arguments".into());
     }
     let current = fs::canonicalize(std::env::current_exe()?)?;
+    #[cfg(target_os = "macos")]
+    return macos::finish(&current, name, pid, message);
+    #[cfg(not(target_os = "macos"))]
+    finish_executable(&current, name, pid, message)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn finish_executable(
+    current: &Path,
+    name: &str,
+    pid: u32,
+    mut message: Option<String>,
+) -> Result<Option<String>> {
     let stage = current.with_file_name(name);
     if fs::symlink_metadata(&stage).is_ok_and(|meta| meta.is_dir() && !meta.is_symlink())
         && fs::canonicalize(&stage)? == stage

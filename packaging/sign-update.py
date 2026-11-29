@@ -7,14 +7,14 @@ import subprocess
 import sys
 import tarfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ARCHIVES = (
     "deshcmd-linux-x86_64.tar.gz",
     "deshcmd-linux-aarch64.tar.gz",
     "deshcmd-windows-x86_64.zip",
-    "deshcmd-macos-aarch64.tar.gz",
-    "deshcmd-macos-x86_64.tar.gz",
+    "deshcmd-macos-aarch64-app.tar.gz",
+    "deshcmd-macos-x86_64-app.tar.gz",
 )
 ED25519_SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
 MAX_SIZE = 256 * 1024 * 1024
@@ -32,12 +32,26 @@ def executable_hash(path):
                 return hashlib.file_digest(binary, "sha256").hexdigest()
     with tarfile.open(path, "r:gz") as archive:
         entries = archive.getmembers()
-        if len(entries) != 1 or entries[0].name != "deshcmd" or not entries[0].isfile():
-            raise ValueError(f"Expected only deshcmd in {path}")
-        if not 0 < entries[0].size <= MAX_SIZE:
+        if path.name.endswith("-app.tar.gz"):
+            members = {}
+            for entry in entries:
+                name = PurePosixPath(entry.name)
+                if (name.parts[:1] != ("DeshCmd.app",) or ".." in name.parts
+                        or name in members or not (entry.isfile() or entry.isdir())):
+                    raise ValueError(f"Invalid app bundle entry in {path}: {entry.name}")
+                members[name] = entry
+            binary = members.get(PurePosixPath("DeshCmd.app/Contents/MacOS/deshcmd"))
+            plist = members.get(PurePosixPath("DeshCmd.app/Contents/Info.plist"))
+            if plist is None or not plist.isfile() or sum(entry.size for entry in entries) > MAX_SIZE:
+                raise ValueError(f"Invalid app bundle in {path}")
+        else:
+            if len(entries) != 1 or entries[0].name != "deshcmd":
+                raise ValueError(f"Expected only deshcmd in {path}")
+            binary = entries[0]
+        if binary is None or not binary.isfile() or not 0 < binary.size <= MAX_SIZE:
             raise ValueError(f"Invalid executable size in {path}")
-        with archive.extractfile(entries[0]) as binary:
-            return hashlib.file_digest(binary, "sha256").hexdigest()
+        with archive.extractfile(binary) as file:
+            return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def describe_asset(path):

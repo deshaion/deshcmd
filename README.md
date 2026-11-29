@@ -30,15 +30,15 @@ On Linux, mark the downloaded AppImage executable with `chmod +x deshcmd-0.1.0-x
 
 ### Standalone updates
 
-Extract the executable from a standalone archive into a folder you can write to. The standalone archives are `deshcmd-linux-x86_64.tar.gz`, `deshcmd-linux-aarch64.tar.gz`, `deshcmd-windows-x86_64.zip`, `deshcmd-macos-aarch64.tar.gz`, and `deshcmd-macos-x86_64.tar.gz`.
+On macOS, install `DeshCmd.app` from the DMG or extract it from `deshcmd-macos-aarch64-app.tar.gz` or `deshcmd-macos-x86_64-app.tar.gz`. Put the app in Applications or another folder where you can replace it. On Linux and Windows, extract the executable from `deshcmd-linux-x86_64.tar.gz`, `deshcmd-linux-aarch64.tar.gz`, or `deshcmd-windows-x86_64.zip` into a folder you can write to.
 
 Choose **Help → Check for Updates…** and then **Install and Restart** when a newer version is ready. You can dismiss an in-progress check and reopen it from Help while it runs.
 
 From a terminal, run `deshcmd --schedule-update` (`--update` is an alias). Exit code 0 means DeshCmd is already up to date or the verified update was scheduled. The helper installs after the command exits and relaunches DeshCmd, so allow it to finish before launching the executable again.
 
-DeshCmd verifies the Ed25519 signature on the release manifest and the SHA-256 digests of the archive and extracted executable. A temporary copy of DeshCmd waits for the original process to exit, stages a backup, installs the new executable, and restarts DeshCmd. It saves the rollback copy as `<executable>.previous` after a successful launch and restores the staged backup if the OS rejects the launch. To restore the rollback copy manually, close DeshCmd and rename it to the original executable filename.
+DeshCmd verifies the Ed25519 signature on the release manifest and the SHA-256 digests of the archive and extracted executable. A temporary copy of DeshCmd waits for the original process to exit and installs the update. On macOS, it verifies the new bundle's code signature, swaps the entire bundle on the same volume, and restores the old bundle if the new app cannot confirm startup. macOS may require approval in **System Settings → Privacy & Security** to open an ad hoc-signed copy. On Linux and Windows, the updater replaces the executable and saves the rollback copy as `<executable>.previous` after a successful launch. To restore that copy manually, close DeshCmd and rename it to the original executable filename.
 
-For APT, Flatpak, Homebrew, and other package managers, use the package manager's update command. AppImages, DMG-installed apps, and the separate versioned Windows executable use manual release downloads. Package maintainers should build with Cargo's default features.
+For APT, Flatpak, Homebrew, and other package managers, use the package manager's update command. AppImages and the separate versioned Windows executable use manual release downloads. Package maintainers should build with Cargo's default features.
 
 #### Set up release signing
 
@@ -65,7 +65,7 @@ In GitHub, open **Settings → Secrets and variables → Actions** and add these
 
 Push a tag matching the workspace version, such as `v0.1.1` for version `0.1.1`, and save a GitHub release for it as a draft. In **Actions → Build desktop packages**, run the workflow with that tag. The workflow embeds the public key, uploads the archives and signed manifest, then publishes the draft and marks it as latest. Prereleases and builds without a configured update key are published with latest promotion disabled.
 
-First-time users and users of pre-updater builds need to download the first standalone build manually. Keep the same key for subsequent releases so installed builds can verify them. A replacement key requires users to download a build that trusts it.
+First-time users and users of pre-updater builds need to download the updater-enabled build manually. On macOS, use a DMG or app archive from a release with signed updates. Keep the same key for subsequent releases so installed builds can verify them. A replacement key requires users to download a build that trusts it.
 
 Update signing authenticates files to DeshCmd. macOS Gatekeeper and Windows SmartScreen use their own code-signing systems.
 
