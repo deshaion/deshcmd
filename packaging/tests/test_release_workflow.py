@@ -3,6 +3,7 @@ import io
 import json
 import os
 import pathlib
+import plistlib
 import runpy
 import subprocess
 import tarfile
@@ -16,6 +17,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         root = pathlib.Path(__file__).resolve().parents[2]
+        cls.root = root
         script = runpy.run_path(str(root / "packaging/sign-update.py"))
         cls.describe_asset = staticmethod(script["describe_asset"])
         cls.workflow = yaml.load(
@@ -48,6 +50,41 @@ class ReleaseWorkflowTest(unittest.TestCase):
                         asset["executable_sha256"],
                         hashlib.sha256(b"Mach-O fixture").hexdigest(),
                     )
+
+    def test_macos_bundle_and_update_archive_include_the_finder_icon(self):
+        step = next(
+            step for step in self.workflow["jobs"]["package"]["steps"]
+            if step.get("name") == "Build and package macOS app"
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            work = pathlib.Path(temporary)
+            target = work / "target/aarch64-apple-darwin/release"
+            target.mkdir(parents=True)
+            (target / "deshcmd").write_bytes(b"Mach-O fixture")
+            (work / "dist").mkdir()
+            (work / "packaging").symlink_to(self.root / "packaging", target_is_directory=True)
+            (work / "LICENSE").symlink_to(self.root / "LICENSE")
+            for command in ("cargo", "codesign", "hdiutil", "plutil"):
+                stub = work / command
+                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.chmod(0o755)
+            env = dict(
+                os.environ, PATH=f"{work}:{os.environ['PATH']}", VERSION="0.1.6",
+                ARCH="aarch64", TARGET="aarch64-apple-darwin", RUNNER_TEMP=temporary,
+                BUILD_STANDALONE="true", PACKAGE="dist/deshcmd-0.1.6-aarch64.dmg",
+                GITHUB_ENV=str(work / "github-env"), TMPDIR=temporary,
+            )
+            subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", step["run"]],
+                env=env, cwd=work, check=True,
+            )
+            contents = work / "deshcmd-dmg/DeshCmd.app/Contents"
+            plist = plistlib.loads((contents / "Info.plist").read_bytes())
+            icon_path = pathlib.Path("Resources") / plist["CFBundleIconFile"]
+            icon = (contents / icon_path).read_bytes()
+            self.assertTrue(icon.startswith(b"icns"))
+            with tarfile.open(work / "dist/deshcmd-macos-aarch64-app.tar.gz") as archive:
+                self.assertEqual(archive.extractfile(f"DeshCmd.app/Contents/{icon_path}").read(), icon)
 
     def test_only_promotes_after_signed_assets_are_uploaded(self):
         self.assertEqual(set(self.workflow["on"]), {"workflow_dispatch"})

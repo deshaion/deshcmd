@@ -176,6 +176,8 @@ jobs:
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           install -m 755 "target/$TARGET/release/deshcmd" "$app/Contents/MacOS/deshcmd"
           install -m 644 LICENSE "$app/Contents/Resources/LICENSE"
+          # The ICNS is rendered from packaging/linux/deshcmd.svg.
+          install -m 644 packaging/macos/DeshCmd.icns "$app/Contents/Resources/DeshCmd.icns"
           ln -s /Applications "$staging/Applications"
 
           # Apple bundle versions use the numeric part of the Cargo version.
@@ -187,6 +189,7 @@ jobs:
           <dict>
             <key>CFBundleIdentifier</key><string>com.github.deshaion.deshcmd</string>
             <key>CFBundleName</key><string>DeshCmd</string>
+            <key>CFBundleIconFile</key><string>DeshCmd.icns</string>
             <key>CFBundleExecutable</key><string>deshcmd</string>
             <key>CFBundlePackageType</key><string>APPL</string>
             <key>CFBundleShortVersionString</key><string>$bundle_version</string>
