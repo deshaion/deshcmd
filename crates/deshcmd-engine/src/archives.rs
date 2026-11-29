@@ -843,7 +843,7 @@ impl Reader {
         {
             return Err(io::Error::other(format!(
                 "Unexpected size for {}",
-                member.path.display()
+                crate::path_label(&member.path)
             )));
         }
         Ok(())
@@ -939,7 +939,7 @@ fn copy_batch_member(
     {
         return Err(io::Error::other(format!(
             "Checksum mismatch for {}",
-            member.path.display()
+            crate::path_label(&member.path)
         )));
     }
     Ok(())
@@ -1322,7 +1322,7 @@ fn select(
         if !files.insert(member.path.clone()) {
             return Err(io::Error::other(format!(
                 "Duplicate archive member: {}",
-                member.path.display()
+                crate::path_label(&member.path)
             )));
         }
         selected.push(member);
@@ -1491,7 +1491,7 @@ impl Worker<'_> {
                     Ok(metadata) if !metadata.is_dir() => {
                         return Err(io::Error::other(format!(
                             "{} is not a regular folder",
-                            target.display()
+                            crate::path_label(&target)
                         )));
                     }
                     Ok(_) => {}
@@ -1587,7 +1587,7 @@ impl Worker<'_> {
                 if !(entry.file_type().is_file() || entry.file_type().is_dir()) {
                     return Err(io::Error::other(format!(
                         "Archive packing requires regular files and directories: {}",
-                        entry.path().display()
+                        crate::path_label(entry.path())
                     )));
                 }
             }
@@ -1639,7 +1639,7 @@ impl Worker<'_> {
             }
         }
         self.finish_item();
-        Ok(format!("Packed {}", output.display()))
+        Ok(format!("Packed {}", crate::path_label(output)))
     }
 
     fn delete_members(&mut self, source: ArchiveSelection) -> io::Result<String> {
@@ -1696,7 +1696,7 @@ fn existing_archive(path: &Path, update: bool) -> io::Result<Option<fs::Metadata
             io::ErrorKind::AlreadyExists,
             format!(
                 "{} already exists. Choose a new name or enable updating an existing archive.",
-                path.display()
+                crate::path_label(path)
             ),
         )),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),

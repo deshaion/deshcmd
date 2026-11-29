@@ -1,5 +1,5 @@
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use deshcmd_engine::{
     self as engine, Column, Command, Entry, Location, Pane, Select, Side, Tab, TabLock, View,
@@ -13,7 +13,7 @@ use crate::dialogs::{self, Tool};
 use crate::folder_sizes::FolderSizes;
 use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews, QUICK_PIXELS};
 use crate::text_preview::LargeTextView;
-use crate::{Action, child, theme::*};
+use crate::{Action, child, path_label, theme::*};
 
 // Tabs, navigation, and room for the details header and one row.
 pub(crate) const MIN_HEIGHT: f32 = 142.;
@@ -86,7 +86,7 @@ impl PanelUi {
 
     pub fn start_path(&mut self) {
         if !self.editing_path {
-            self.path_draft = self.base.display().to_string();
+            self.path_draft = path_label(&self.base);
         }
         self.editing_path = true;
         self.request_path = true;
@@ -171,7 +171,7 @@ impl PanelUi {
         let display_path = tab.location().display_path();
         if self.tab_id != tab.id || self.base != display_path {
             self.tab_id = tab.id;
-            self.path_draft = display_path.display().to_string();
+            self.path_draft = path_label(&display_path);
             self.base = display_path;
             self.filter.clone_from(&tab.filter().text);
         }
@@ -254,7 +254,7 @@ impl PanelUi {
         {
             contents.add(
                 egui::Label::new(label(
-                    format!("Cached rows · Opening {}", preview.path.display()),
+                    format!("Cached rows · Opening {}", path_label(&preview.path)),
                     12.,
                     SUB,
                 ))
@@ -490,7 +490,7 @@ impl PanelUi {
                                 if pinned {
                                     ui.label("Pinned tab");
                                 }
-                                ui.label(tab.location().display_path().display().to_string());
+                                ui.label(path_label(&tab.location().display_path()));
                             })
                             .context_menu(|ui| {
                                 let pin_label = if pinned { "Unpin tab" } else { "Pin tab" };
@@ -602,10 +602,7 @@ impl PanelUi {
                 .max_height(250.)
                 .show(ui, |ui| {
                     for (index, location) in tab.history().enumerate().rev() {
-                        if ui
-                            .button(location.display_path().display().to_string())
-                            .clicked()
-                        {
+                        if ui.button(path_label(&location.display_path())).clicked() {
                             actions.push(Action::Command(Command::History(side, index)));
                             ui.close();
                         }
@@ -674,7 +671,12 @@ impl PanelUi {
                 && root.input(|input| input.key_pressed(egui::Key::Enter))
             {
                 if !self.path_draft.trim().is_empty() {
-                    actions.push(Action::Path(side, PathBuf::from(self.path_draft.trim())));
+                    let path = if self.path_draft == path_label(&self.base) {
+                        self.base.clone()
+                    } else {
+                        PathBuf::from(self.path_draft.trim())
+                    };
+                    actions.push(Action::Path(side, path));
                 }
                 edit.surrender_focus();
                 self.editing_path = false;
@@ -732,7 +734,7 @@ impl PanelUi {
             if path_response.clicked() {
                 self.start_path();
             }
-            path_response.on_hover_text(display_path.display().to_string());
+            path_response.on_hover_text(path_label(&display_path));
         }
     }
 
@@ -851,16 +853,18 @@ fn crumbs(path: &Path, home: &Path) -> Vec<(String, PathBuf)> {
     }
     let mut current = PathBuf::new();
     let mut result = Vec::new();
-    for component in path.components() {
-        if matches!(component, std::path::Component::Prefix(_)) {
-            current.push(component);
-            continue;
-        }
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         current.push(component);
-        let text = if matches!(component, std::path::Component::RootDir) {
-            current.display().to_string()
-        } else {
-            component.as_os_str().to_string_lossy().into_owned()
+        let text = match component {
+            Component::Prefix(_) => {
+                if !path.has_root() || matches!(components.peek(), Some(Component::RootDir)) {
+                    continue;
+                }
+                path_label(&current)
+            }
+            Component::RootDir => path_label(&current),
+            _ => component.as_os_str().to_string_lossy().into_owned(),
         };
         result.push((text, current.clone()));
     }
@@ -1209,7 +1213,7 @@ fn row_interaction(
     }
     if show_tooltips {
         response.clone().on_hover_text({
-            let mut hint = format!("{}\n{}", entry.path.display(), entry.kind.label());
+            let mut hint = format!("{}\n{}", path_label(&entry.path), entry.kind.label());
             if !entry.is_dir() {
                 hint.push_str(&format!(" · {}", metric(entry.size)));
             }
@@ -1535,7 +1539,7 @@ pub(crate) fn value(entry: &Entry, column: Column, show_modified_time: bool) -> 
             .unwrap_or_else(|| "—".into()),
         Column::Kind => entry.kind.label().into(),
         Column::Extension => entry.extension.clone(),
-        Column::Path => entry.path.display().to_string(),
+        Column::Path => path_label(&entry.path),
         Column::Attributes => entry.attributes.clone(),
         Column::Comment => entry.comment.clone(),
     }
@@ -1625,7 +1629,7 @@ fn panel_status(
     if let Some(path) = tab.pending_navigation() {
         ui.spinner();
         ui.add(egui::Label::new(label("Opening…", 11., ACCENT)).truncate())
-            .on_hover_text(path.display().to_string());
+            .on_hover_text(path_label(path));
     }
     let shown = tab.visible_count();
     if tab.provisional() {
@@ -1816,6 +1820,25 @@ pub(crate) fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_breadcrumb_labels_keep_native_navigation_targets() {
+        let home = Path::new(r"D:\Home");
+        let drive = Path::new(r"\\?\C:\");
+        let folder = drive.join("Test");
+        assert_eq!(
+            crumbs(&folder, home),
+            vec![("C:\\".into(), drive.into()), ("Test".into(), folder)]
+        );
+        assert_eq!(crumbs(drive, home), vec![("C:\\".into(), drive.into())]);
+
+        let share = Path::new(r"\\?\UNC\server\share");
+        assert_eq!(
+            crumbs(share, home),
+            vec![(r"\\server\share".into(), share.into())]
+        );
+    }
 
     #[test]
     fn modified_column_keeps_the_date_when_the_time_will_not_fit() {

@@ -391,7 +391,7 @@ fn replace_and_restart(target: &Path, stage: &Path, helper: &Path, key: &[u8; 32
         fs::rename(&backup_copy, target).map_err(|rollback| {
             format!(
                 "Launch failed ({error}). Restore {} manually ({rollback}).",
-                backup_copy.display()
+                deshcmd_engine::path_label(&backup_copy)
             )
         })?;
         return Err(format!(
@@ -404,7 +404,7 @@ fn replace_and_restart(target: &Path, stage: &Path, helper: &Path, key: &[u8; 32
     if let Err(error) = fs::rename(&backup_copy, &backup) {
         eprintln!(
             "Could not move the update backup to {}. {error}",
-            backup.display()
+            deshcmd_engine::path_label(&backup)
         );
     }
     Ok(())
@@ -449,7 +449,7 @@ pub fn finish(mut args: impl Iterator<Item = OsString>) -> Result<Option<String>
         if message.is_none() && backup.is_file() {
             message = Some(format!(
                 "DeshCmd updated successfully. The backup is at {}.",
-                backup.display()
+                deshcmd_engine::path_label(&backup)
             ));
         }
         let _ = fs::remove_dir(stage);

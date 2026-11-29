@@ -2549,12 +2549,37 @@ fn make_pane(saved: SavedPane, fallback: PathBuf, ids: &mut u64) -> Pane {
     }
 }
 
-pub fn display_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
+/// Format a filesystem path for display.
+pub fn path_label(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        windows_path_label(&path)
+    } else {
+        path.into_owned()
+    }
 }
+
+fn windows_path_label(path: &str) -> String {
+    if let Some(relative) = path.strip_prefix(r"\\?\") {
+        if let Some(unc) = relative.strip_prefix(r"UNC\") {
+            return format!(r"\\{unc}");
+        }
+        if let [drive, b':', b'\\', ..] = relative.as_bytes()
+            && drive.is_ascii_alphabetic()
+        {
+            return relative.to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+pub fn display_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path_label(path),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 pub fn lines(input: &str) -> impl Iterator<Item = &str> {
     input
         .trim_start_matches('\u{feff}')
@@ -2661,7 +2686,7 @@ pub fn local_properties(path: &Path) -> Option<String> {
     if metadata.is_symlink() {
         return std::fs::read_link(path)
             .ok()
-            .map(|target| format!("Link target  {}", target.display()));
+            .map(|target| format!("Link target  {}", path_label(&target)));
     }
     #[cfg(unix)]
     {

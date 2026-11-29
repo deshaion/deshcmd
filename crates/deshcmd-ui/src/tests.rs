@@ -436,7 +436,7 @@ fn panel_navigation_and_preview_shortcuts() {
     );
     time.set(time.get() + 1.);
     draw(&mut app, &mut frame, vec![]);
-    let path_hint = folder.display().to_string();
+    let path_hint = path_label(&folder);
     assert!(frame_contains(
         &draw(&mut app, &mut frame, vec![]),
         &path_hint
@@ -534,7 +534,8 @@ fn panel_navigation_and_preview_shortcuts() {
     press(&mut app, &mut frame, Key::Tab, plain);
     assert_eq!(app.engine.settings.active, side);
 
-    press(&mut app, &mut frame, Key::L, egui::Modifiers::COMMAND);
+    let shapes = press(&mut app, &mut frame, Key::L, egui::Modifiers::COMMAND);
+    assert!(frame_contains(&shapes, &path_label(&parent)));
     let path_field = panes::path_id(side);
     assert!(ctx.memory(|memory| memory.has_focus(path_field)));
     let pos = ctx.read_response(path_field).unwrap().rect.center() + vec2(0., 60.);
@@ -965,7 +966,7 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     let shapes = draw(&mut app);
     assert!(frame_contains(&shapes, "Operations"));
     assert!(frame_contains(&shapes, "25%"));
-    let right_summary = format!("right · {}", right.parent().unwrap().display());
+    let right_summary = format!("right · {}", path_label(right.parent().unwrap()));
     assert!(frame_contains(&shapes, &right_summary));
     assert!(!frame_contains(&shapes, "Calculate size · On hold"));
     app.interface.queue = false;
@@ -1165,7 +1166,7 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     assert!(frame_contains(&shapes, "1 skipped"));
     assert!(frame_contains(
         &shapes,
-        &format!("shared.txt · {}", source.parent().unwrap().display())
+        &format!("shared.txt · {}", path_label(source.parent().unwrap()))
     ));
     assert!(frame_contains(&shapes, &right_summary));
     app.invoke(Side::Right, Tool::JobDetails(id), &ctx);
@@ -1173,11 +1174,11 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     let shapes = draw(&mut app);
     assert!(frame_contains(
         &shapes,
-        &format!("Sources\n{}", source.display())
+        &format!("Sources\n{}", path_label(&source))
     ));
     assert!(frame_contains(
         &shapes,
-        &format!("Destination\n{}", right.display())
+        &format!("Destination\n{}", path_label(&right))
     ));
 
     app.dialog = None;
@@ -1355,7 +1356,7 @@ fn quick_view_changes_between_a_large_log_image_and_unavailable_file() {
                 assert!(
                     Instant::now() < deadline,
                     "Quick View timed out for {}",
-                    path.display()
+                    path_label(path)
                 );
                 std::thread::sleep(Duration::from_millis(2));
             }

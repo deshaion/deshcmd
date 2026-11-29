@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -7,7 +8,7 @@ use deshcmd_engine::{Command, Location, Side};
 use eframe::egui::{self, Id, TextEdit, Ui};
 use serde::{Deserialize, Serialize};
 
-use crate::{App, dialogs::absolute_input, theme::*};
+use crate::{App, dialogs::absolute_input, path_label, theme::*};
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Page {
@@ -47,6 +48,7 @@ pub(crate) struct FindFiles {
     locations: String,
     initial_location: String,
     initial_roots: Vec<Hit>,
+    chosen_locations: HashMap<String, PathBuf>,
     options: Options,
     pool: Option<ReadPool<(), SearchRun>>,
     running: bool,
@@ -92,7 +94,8 @@ impl App {
         find.side = side;
         find.page = Page::Standard;
         find.scope = Scope::Locations;
-        find.locations = location.display_path().display().to_string();
+        find.locations = path_label(&location.display_path());
+        find.chosen_locations.clear();
         find.initial_location.clone_from(&find.locations);
         find.initial_roots = roots(location);
         find.error.clear();
@@ -205,7 +208,9 @@ impl App {
                     } else {
                         find.locations.clear();
                     }
-                    find.locations.push_str(&path.display().to_string());
+                    let label = path_label(&path);
+                    find.locations.push_str(&label);
+                    find.chosen_locations.insert(label, path);
                 }
             }
             Some(Action::Open(hit)) => {
@@ -252,14 +257,22 @@ impl App {
         let side = find.side;
         let tab = self.engine.tab(side);
         let mut locations: Vec<Hit> = match find.scope {
-            Scope::Locations if find.locations == find.initial_location => {
+            Scope::Locations
+                if find.locations == find.initial_location
+                    && !find.chosen_locations.contains_key(&find.locations) =>
+            {
                 find.initial_roots.clone()
             }
             Scope::Locations => find
                 .locations
                 .lines()
                 .filter(|line| !line.trim().is_empty())
-                .map(|line| absolute_input(tab.base(), &self.engine.home, line).map(Hit::local))
+                .map(|line| {
+                    if let Some(path) = find.chosen_locations.get(line) {
+                        return Ok(Hit::local(path.clone()));
+                    }
+                    absolute_input(tab.base(), &self.engine.home, line).map(Hit::local)
+                })
                 .collect::<Result<_, _>>()?,
             Scope::Selected => {
                 if let Some(archive) = tab.archive_selection() {
@@ -655,7 +668,7 @@ impl FindFiles {
             .show_rows(ui, 23., results.hits.len(), |ui, range| {
                 for index in range {
                     let (hit, group) = &results.hits[index];
-                    let path = hit.display_path().display().to_string();
+                    let path = path_label(&hit.display_path());
                     let text = group.map_or_else(
                         || path.clone(),
                         |number| format!("Group {number}    {path}"),

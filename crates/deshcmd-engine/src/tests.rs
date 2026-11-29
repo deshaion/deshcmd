@@ -1401,3 +1401,20 @@ fn deleting_focused_rows_prefers_the_next_survivor_then_the_previous_one() {
         assert_eq!(engine.take_cursor_restored(side), expected.is_some());
     }
 }
+
+#[test]
+fn windows_path_label_displays_drive_and_unc_paths_in_standard_form() {
+    for (path, expected) in [
+        (
+            r"\\?\C:\Users\user\Downloads\Test",
+            r"C:\Users\user\Downloads\Test",
+        ),
+        (r"\\?\C:\", r"C:\"),
+        (r"\\?\UNC\server\share\Test", r"\\server\share\Test"),
+        (r"C:\Test", r"C:\Test"),
+        (r"\\server\share\Test", r"\\server\share\Test"),
+        (r"\\?\Volume{guid}\Test", r"\\?\Volume{guid}\Test"),
+    ] {
+        assert_eq!(windows_path_label(path), expected);
+    }
+}

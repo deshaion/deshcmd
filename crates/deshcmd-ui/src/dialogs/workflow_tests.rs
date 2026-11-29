@@ -170,11 +170,30 @@ fn create_rename_link_and_comment_dialogs_validate_and_apply() {
 }
 
 #[test]
+#[cfg(unix)]
+fn copy_and_move_keep_the_original_destination_until_edited() {
+    let mut session = Session::new();
+    let destination = session.right.join("folder with trailing space ");
+    std::fs::create_dir(&destination).unwrap();
+    let source = session.left.join("original.txt");
+
+    let copy = Dialog::transfer(Side::Left, vec![source.clone()], destination.clone(), false);
+    session.submit(&copy);
+    assert!(destination.join("original.txt").is_file());
+
+    let mut moving = Dialog::transfer(Side::Left, vec![source.clone()], destination, true);
+    moving.primary = "~/right".into();
+    session.submit(&moving);
+    assert!(session.right.join("original.txt").is_file());
+    assert!(!source.exists());
+}
+
+#[test]
 fn transfer_split_and_checksum_forms_queue_expected_work() {
     let mut session = Session::new();
     let original = session.left.join("original.txt");
     let mut copy = session.dialog(Tool::Copy);
-    assert_eq!(copy.primary, session.right.display().to_string());
+    assert_eq!(copy.primary, path_label(&session.right));
     copy.primary = "missing".into();
     assert!(
         session
@@ -341,7 +360,7 @@ fn file_clipboard_distinguishes_local_cut_from_external_copies_and_text() {
     let transfer = app.dialog.take().unwrap();
     assert!(matches!(transfer.tool, Tool::Move));
     assert_eq!(transfer.paths, std::slice::from_ref(&source));
-    assert_eq!(transfer.primary, right.display().to_string());
+    assert_eq!(transfer.primary, path_label(&right));
 
     let external = left.join("external.txt");
     native.borrow_mut().files = vec![external.clone()];
@@ -418,7 +437,7 @@ fn dropping_into_an_archive_offers_pack_and_rejects_moving() {
     );
     let dialog = session.app.dialog.take().unwrap();
     assert!(matches!(dialog.kind, Kind::Transfer));
-    assert_eq!(dialog.primary, session.right.display().to_string());
+    assert_eq!(dialog.primary, path_label(&session.right));
     assert!(session.app.engine.jobs.is_empty());
 }
 

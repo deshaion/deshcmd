@@ -434,7 +434,7 @@ impl Previews {
             Preview::Image { size, rgba } => {
                 let image = ColorImage::from_rgba_unmultiplied(size, &rgba);
                 let texture = self.ctx.load_texture(
-                    key.path.display().to_string(),
+                    crate::path_label(&key.path),
                     image,
                     egui::TextureOptions::LINEAR,
                 );

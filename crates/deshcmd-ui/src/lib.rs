@@ -23,6 +23,7 @@ use eframe::egui;
 use egui::{Align, Id, Key, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
 use dialogs::{Dialog, Tool};
+use engine::path_label;
 use panes::PanelUi;
 use previews::Previews;
 use theme::*;
@@ -631,15 +632,7 @@ impl App {
                 ui.label(label("PLACES", 11., MUTED).strong());
                 ui.add_space(3.);
                 let home = self.engine.home.clone();
-                if place(
-                    ui,
-                    Icon::Home,
-                    "Home",
-                    &home.display().to_string(),
-                    current == home,
-                )
-                .clicked()
-                {
+                if place(ui, Icon::Home, "Home", &path_label(&home), current == home).clicked() {
                     actions.push(Action::Path(side, home));
                 }
                 for entry in self.places.iter().filter(|entry| !entry.drive) {
@@ -650,7 +643,7 @@ impl App {
                         ui,
                         Icon::Folder,
                         &entry.name,
-                        &entry.path.display().to_string(),
+                        &path_label(&entry.path),
                         current == entry.path,
                     )
                     .clicked()
@@ -692,7 +685,7 @@ impl App {
                         ui,
                         Icon::Star,
                         &entry.name,
-                        &entry.path.display().to_string(),
+                        &path_label(&entry.path),
                         current == entry.path,
                     );
                     if response.clicked() {
@@ -716,7 +709,7 @@ impl App {
                         ui,
                         Icon::Drive,
                         &entry.name,
-                        &entry.path.display().to_string(),
+                        &path_label(&entry.path),
                         current == entry.path,
                     );
                     if response.clicked() {
@@ -944,7 +937,7 @@ impl App {
                                 )
                                 .desired_width(45.),
                             )
-                            .on_hover_text(&job.progress.current);
+                            .on_hover_text(path_label(Path::new(&job.progress.current)));
                         }
                         if !job.paths.items.is_empty()
                             || job.paths.destination.is_some()
@@ -1642,7 +1635,7 @@ fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
         return;
     }
     ui.horizontal(|ui| {
-        let path_label = |ui: &mut Ui, path: &Path, more: usize, width: f32| {
+        let draw_path = |ui: &mut Ui, path: &Path, more: usize, width: f32| {
             let mut summary = engine::display_name(path);
             if more > 0 {
                 summary.push_str(&format!(" +{more}"));
@@ -1651,7 +1644,7 @@ fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
             {
-                summary.push_str(&format!(" · {}", parent.display()));
+                summary.push_str(&format!(" · {}", path_label(parent)));
             }
             let width = width.max(0.);
             ui.allocate_ui_with_layout(
@@ -1660,7 +1653,7 @@ fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
                 |ui| {
                     ui.set_min_width(width);
                     ui.add(egui::Label::new(label(summary, 12., SUB)).truncate())
-                        .on_hover_text(path.display().to_string());
+                        .on_hover_text(path_label(path));
                 },
             );
         };
@@ -1671,13 +1664,13 @@ fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
             } else {
                 width
             };
-            path_label(ui, item, paths.items.len() - 1, width);
+            draw_path(ui, item, paths.items.len() - 1, width);
         }
         if let Some(destination) = destination {
             if item.is_some() {
                 ui.label(label("To", 12., MUTED));
             }
-            path_label(ui, destination, 0, ui.available_width());
+            draw_path(ui, destination, 0, ui.available_width());
         }
     });
 }
