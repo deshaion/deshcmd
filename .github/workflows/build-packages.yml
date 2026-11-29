@@ -119,11 +119,16 @@ jobs:
           version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
             jq -er '.packages[] | select(.name == "deshcmd") | .version')
           mkdir -p dist
-          printf 'VERSION=%s\nPACKAGE=dist/deshcmd-%s-%s.%s\n' \
-            "$version" "$version" "$ARCH" "$EXTENSION" >> "$GITHUB_ENV"
+          package="dist/deshcmd-$version-$ARCH.$EXTENSION"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            package="dist/deshcmd-windows-${ARCH/x86_64/x64}-$version.exe"
+          elif [[ "$EXTENSION" == AppImage || "$EXTENSION" == dmg ]]; then
+            package="dist/deshcmd-$version-$ARCH-no-updater.$EXTENSION"
+          fi
+          printf 'VERSION=%s\nPACKAGE=%s\n' "$version" "$package" >> "$GITHUB_ENV"
 
       - name: Build desktop executable
-        if: matrix.extension != ''
+        if: matrix.extension != '' && (runner.os != 'Windows' || env.BUILD_STANDALONE != 'true')
         run: cargo +stable build --locked --release --package deshcmd --target "$TARGET"
 
       - name: Package Linux AppImage
@@ -151,10 +156,6 @@ jobs:
           ln -s usr/bin/deshcmd "$appdir/AppRun"
           desktop-file-validate "$appdir/deshcmd.desktop"
           APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --runtime-file "$runtime" "$appdir" "$PACKAGE"
-
-      - name: Package Windows executable
-        if: runner.os == 'Windows'
-        run: cp "target/$TARGET/release/deshcmd.exe" "$PACKAGE"
 
       - name: Package macOS disk image
         if: runner.os == 'macOS'
@@ -189,14 +190,6 @@ jobs:
           hdiutil create -volname DeshCmd -srcfolder "$staging" -fs HFS+ -format UDZO "$PACKAGE"
           hdiutil verify "$PACKAGE"
 
-      - name: Upload package
-        if: matrix.extension != ''
-        uses: actions/upload-artifact@v7
-        with:
-          path: ${{ env.PACKAGE }}
-          archive: false
-          if-no-files-found: error
-
       - name: Build and archive standalone executable
         if: env.BUILD_STANDALONE == 'true'
         env:
@@ -219,6 +212,18 @@ jobs:
             COPYFILE_DISABLE=1 tar -czf "$asset" -C "$executable" deshcmd
           fi
           printf 'STANDALONE_ASSET=%s\n' "$asset" >> "$GITHUB_ENV"
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        run: cp "target/$TARGET/release/deshcmd.exe" "$PACKAGE"
+
+      - name: Upload package
+        if: matrix.extension != ''
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.PACKAGE }}
+          archive: false
+          if-no-files-found: error
 
       - name: Upload standalone archive
         if: env.BUILD_STANDALONE == 'true'

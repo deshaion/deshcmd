@@ -4,6 +4,24 @@ fn deshcmd() -> Command {
     Command::new(env!("CARGO_BIN_EXE_deshcmd"))
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_executable_has_one_shell_icon_group() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::UI::Shell::ExtractIconExW;
+
+    let executable: Vec<u16> = Path::new(env!("CARGO_BIN_EXE_deshcmd"))
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    // SAFETY: The path is NUL-terminated. Null outputs and index -1 query the group count.
+    let count = unsafe { ExtractIconExW(executable.as_ptr(), -1, null_mut(), null_mut(), 0) };
+    assert_eq!(count, 1, "the DeshCmd icon should be the first shell icon");
+}
+
 #[test]
 fn help_prints_usage_without_opening_a_window() {
     for flag in ["--help", "-h"] {
