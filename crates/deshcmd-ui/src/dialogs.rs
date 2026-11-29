@@ -8,7 +8,7 @@ use deshcmd_engine::{
 use eframe::egui;
 use egui::{Align, Id, Layout, TextEdit, Ui};
 
-use crate::{Action, App, COPY_PATH_SHORTCUT, FileClipboard, path_label, theme::*};
+use crate::{Action, App, COPY_PATH_SHORTCUT, FileClipboard, path_label, submenu, theme::*};
 
 const CONFLICT_RESIZE_GUTTER: f32 = 12.;
 
@@ -341,7 +341,7 @@ pub(crate) fn selection_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>)
         Tool::UnmarkMask,
         actions,
     );
-    ui.menu_button("Match focused item", |ui| {
+    submenu(ui, "Match focused item", |ui| {
         for (label, col) in [
             ("Base name", Column::Name),
             ("Extension", Column::Extension),
@@ -378,7 +378,7 @@ pub(crate) fn selection_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>)
     ] {
         menu_item(ui, side, name, tool, actions);
     }
-    ui.menu_button("Copy information", |ui| {
+    submenu(ui, "Copy information", |ui| {
         let copy_path = format!(
             "Full paths · {}",
             ui.ctx().format_shortcut(&COPY_PATH_SHORTCUT)
@@ -408,7 +408,7 @@ pub(crate) fn tools_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
     menu_item(ui, side, "Settings…", Tool::Settings, actions);
     ui.separator();
     menu_item(ui, side, "Open Terminal · F9", Tool::OpenTerminal, actions);
-    ui.menu_button("Archives", |ui| {
+    submenu(ui, "Archives", |ui| {
         for (name, tool) in [
             ("Browse archive", Tool::BrowseArchive),
             ("Unlock archive…", Tool::UnlockArchive),
@@ -436,7 +436,7 @@ pub(crate) fn tools_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
         Tool::InstallMenuEntry,
         actions,
     );
-    ui.menu_button("Workspace", |ui| {
+    submenu(ui, "Workspace", |ui| {
         cmd(
             ui,
             "Open active path in both panels",
@@ -476,7 +476,7 @@ pub(crate) fn tools_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
             actions,
         );
     });
-    ui.menu_button("Create link", |ui| {
+    submenu(ui, "Create link", |ui| {
         menu_item(ui, side, "Symbolic link…", Tool::Symlink, actions);
         menu_item(ui, side, "Hard link…", Tool::Hardlink, actions);
         if cfg!(windows) {

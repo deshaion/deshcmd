@@ -839,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "deshcmd"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "arboard",
  "deshcmd-engine",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "deshcmd-engine"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "blake2b_simd",
  "blake2s_simd",
@@ -901,7 +901,7 @@ dependencies = [
 
 [[package]]
 name = "deshcmd-ui"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "deshcmd-engine",

@@ -34,6 +34,34 @@ const COPY_PATH_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     Key::C,
 );
 
+fn toolbar_menu(ui: &mut Ui, title: &str, add_items: impl FnOnce(&mut Ui)) {
+    let button = ui.button(title);
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let available_height = ui.ctx().content_rect().bottom() - button.rect.bottom();
+            scroll_menu(ui, available_height, add_items);
+        });
+}
+
+fn submenu(ui: &mut Ui, title: &str, add_items: impl FnOnce(&mut Ui)) {
+    ui.menu_button(title, |ui| {
+        // Egui can shift a submenu vertically to fit it anywhere in the window.
+        let available_height = ui.ctx().content_rect().height();
+        scroll_menu(ui, available_height, add_items);
+    });
+}
+
+fn scroll_menu(ui: &mut Ui, available_height: f32, add_items: impl FnOnce(&mut Ui)) {
+    let margin = egui::Frame::popup(ui.style()).total_margin().sum().y;
+    let max_height = (available_height - margin).max(1.);
+    // ScrollArea also uses the Ui's height, which starts at the popup's cached size.
+    ui.set_max_height(max_height);
+    egui::ScrollArea::vertical()
+        .min_scrolled_height(1.)
+        .show(ui, add_items);
+}
+
 #[derive(Clone)]
 pub struct Place {
     pub name: String,
@@ -437,18 +465,17 @@ impl App {
             Layout::left_to_right(Align::Center),
         );
         toolbar.spacing_mut().item_spacing.x = 5.;
-        toolbar.menu_button("File", |ui| dialogs::file_menu(ui, side, actions));
-        toolbar.menu_button("Select", |ui| dialogs::selection_menu(ui, side, actions));
-        toolbar.menu_button("View", |ui| self.view_menu(ui, side, actions));
-        toolbar.menu_button("Tools", |ui| {
-            let bottom_margin = egui::Frame::menu(ui.style()).total_margin().bottom;
-            let available_height =
-                ui.ctx().content_rect().bottom() - ui.cursor().top() - bottom_margin;
-            egui::ScrollArea::vertical()
-                .max_height(available_height.max(1.))
-                .show(ui, |ui| dialogs::tools_menu(ui, side, actions));
+        toolbar_menu(&mut toolbar, "File", |ui| {
+            dialogs::file_menu(ui, side, actions)
         });
-        toolbar.menu_button("Help", |ui| {
+        toolbar_menu(&mut toolbar, "Select", |ui| {
+            dialogs::selection_menu(ui, side, actions)
+        });
+        toolbar_menu(&mut toolbar, "View", |ui| self.view_menu(ui, side, actions));
+        toolbar_menu(&mut toolbar, "Tools", |ui| {
+            dialogs::tools_menu(ui, side, actions)
+        });
+        toolbar_menu(&mut toolbar, "Help", |ui| {
             if self.desktop.supports_updates() && ui.button("Check for Updates…").clicked() {
                 actions.push(Action::CheckForUpdates);
                 ui.close();

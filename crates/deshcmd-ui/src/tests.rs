@@ -139,6 +139,136 @@ fn update_item_is_visible_in_help_in_a_short_window() {
 }
 
 #[test]
+fn toolbar_menus_scroll_only_when_their_items_do_not_fit() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().to_path_buf();
+    let ctx = egui::Context::default();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &creation,
+        Box::new(TestDesktop::default()),
+        path.clone(),
+        [path.clone(), path],
+        true,
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |height, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., height))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let visible_label = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                shape.clip_rect.contains_rect(bounds).then_some(bounds)
+            }
+            _ => None,
+        })
+    };
+    let wheel = |delta, phase| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., delta),
+        source: egui::MouseWheelSource::Wheel,
+        phase,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    for (menu, first, last) in [
+        ("Tools", "Settings…", "Wipe files…"),
+        ("File", "New folder · F7", "Quit"),
+        ("Select", "Mark all · Ctrl+A", "Filter Options…"),
+        ("View", "Details", "Refresh · Ctrl+R"),
+        ("Help", "Keyboard shortcuts · F1", "About DeshCmd"),
+    ] {
+        let tall = 900.;
+        let short = 220.;
+        let button = visible_label(&draw(tall, vec![]), menu).unwrap().center();
+        draw(tall, vec![egui::Event::PointerMoved(button)]);
+        for pressed in [true, false] {
+            draw(
+                tall,
+                vec![egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+
+        let full = draw(tall, vec![]);
+        assert!(visible_label(&full, last).is_some(), "{menu} should fit");
+        let first_in_full = visible_label(&full, first).unwrap();
+        draw(
+            tall,
+            vec![egui::Event::PointerMoved(first_in_full.center())],
+        );
+        draw(tall, vec![wheel(-1_000., egui::TouchPhase::Move)]);
+        assert_eq!(
+            visible_label(&draw(tall, vec![]), first),
+            Some(first_in_full)
+        );
+        draw(tall, vec![wheel(0., egui::TouchPhase::End)]);
+
+        if menu != "Help" {
+            draw(short, vec![]);
+            let compact = draw(short, vec![]);
+            let first_in_compact = visible_label(&compact, first).unwrap();
+            assert!(
+                first_in_compact.top() > button.y,
+                "{menu} should stay below its button"
+            );
+            assert!(
+                visible_label(&compact, last).is_none(),
+                "{menu} should overflow"
+            );
+            draw(
+                short,
+                vec![egui::Event::PointerMoved(first_in_compact.center())],
+            );
+            draw(short, vec![wheel(-1_000., egui::TouchPhase::Move)]);
+            let mut scrolled = false;
+            for _ in 0..4 {
+                scrolled |= visible_label(&draw(short, vec![]), last).is_some();
+            }
+            assert!(scrolled, "{menu} should scroll to {last}");
+            draw(short, vec![wheel(0., egui::TouchPhase::End)]);
+        } else {
+            assert!(visible_label(&draw(short, vec![]), last).is_some());
+        }
+
+        draw(tall, vec![]);
+        let expanded = draw(tall, vec![]);
+        assert!(
+            visible_label(&expanded, first).is_some(),
+            "{menu} should reset after growing"
+        );
+        assert!(
+            visible_label(&expanded, last).is_some(),
+            "{menu} should fit after growing"
+        );
+        draw(
+            tall,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+}
+
+#[test]
 fn escape_dismisses_an_update_check_and_ignores_its_result() {
     let root = tempfile::tempdir().unwrap();
     let ctx = egui::Context::default();
