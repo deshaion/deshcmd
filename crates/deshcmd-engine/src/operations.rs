@@ -564,7 +564,8 @@ impl Worker<'_> {
             if self.control.cancelled() || error.to_string() == "Cancelled" {
                 return Err(error);
             }
-            self.warnings.push(format!("{}: {error}", path.display()));
+            self.warnings
+                .push(format!("{}: {error}", crate::path_label(path)));
         }
         self.finish_item();
         Ok(())
@@ -707,7 +708,8 @@ impl Worker<'_> {
                         &path,
                         || self.control.check(),
                         |error| {
-                            self.warnings.push(format!("{}: {error}", path.display()));
+                            self.warnings
+                                .push(format!("{}: {error}", crate::path_label(&path)));
                         },
                     )?;
                     files += stats.files;
@@ -1120,7 +1122,7 @@ impl Worker<'_> {
                     if let Err(error) = transfer.worker.attempt(&path, Err(error)) {
                         transfer
                             .details
-                            .push(format!("Stopped at {}", path.display()));
+                            .push(format!("Stopped at {}", crate::path_label(&path)));
                         stopped = Some(error);
                         break;
                     }
@@ -1296,8 +1298,8 @@ impl Transfer<'_, '_> {
         if choice == Collision::Skip && exists(&target) {
             self.details.push(format!(
                 "Skipped {} because {} already exists",
-                source.display(),
-                target.display()
+                crate::path_label(source),
+                crate::path_label(&target)
             ));
             return Ok(false);
         }
@@ -1389,7 +1391,7 @@ impl Transfer<'_, '_> {
             if self.worker.warnings.len() != warnings_before {
                 return Err(io::Error::other(format!(
                     "The incoming folder could not be copied. The existing item remains at {}",
-                    target.display()
+                    crate::path_label(target)
                 )));
             }
             match staged.symlink_metadata() {
@@ -1404,20 +1406,20 @@ impl Transfer<'_, '_> {
             if !same_metadata(&original, &target.symlink_metadata()?) {
                 return Err(io::Error::other(format!(
                     "The destination changed while copying: {}",
-                    target.display()
+                    crate::path_label(target)
                 )));
             }
             publish_renaming_existing(&staged, target, &backup)?;
             self.transferred.extend(staged_transfers);
             self.details.push(format!(
                 "Previous item at {} kept as {}",
-                target.display(),
-                backup.display()
+                crate::path_label(target),
+                crate::path_label(&backup)
             ));
             if self.moving && !complete {
                 self.worker.warnings.push(format!(
                     "{} retained because some contents were skipped",
-                    source.display()
+                    crate::path_label(source)
                 ));
             }
             Ok(complete)
@@ -1429,7 +1431,7 @@ impl Transfer<'_, '_> {
         }) {
             self.worker.warnings.push(format!(
                 "Could not remove transfer staging files at {}: {error}",
-                staging_path.display()
+                crate::path_label(&staging_path)
             ));
         }
         result
@@ -1466,7 +1468,7 @@ impl Transfer<'_, '_> {
                         }
                         self.worker
                             .warnings
-                            .push(format!("{}: {error}", entry.path().display()));
+                            .push(format!("{}: {error}", crate::path_label(&entry.path())));
                         complete = false;
                     }
                 }
@@ -1485,7 +1487,7 @@ impl Transfer<'_, '_> {
         if top && !complete && self.moving {
             self.worker.warnings.push(format!(
                 "{} retained because some contents were skipped or could not be copied",
-                source.display()
+                crate::path_label(source)
             ));
         }
         Ok(complete || (!self.moving && copied))
@@ -1731,15 +1733,15 @@ fn publish_renaming_existing(staged: &Path, target: &Path, backup: &Path) -> io:
         if let Err(restore_error) = rename_noreplace(backup, target) {
             return Err(io::Error::other(format!(
                 "Could not publish {}: {error}. The previous item is at {}. Could not restore it: {restore_error}",
-                target.display(),
-                backup.display()
+                crate::path_label(target),
+                crate::path_label(backup)
             )));
         }
         return Err(io::Error::new(
             error.kind(),
             format!(
                 "Could not publish {}: {error}. Restored the previous item",
-                target.display()
+                crate::path_label(target)
             ),
         ));
     }
@@ -1981,7 +1983,7 @@ impl Worker<'_> {
             if exists(&target) {
                 return Err(io::Error::other(format!(
                     "{} already exists",
-                    target.display()
+                    crate::path_label(&target)
                 )));
             }
             outputs.push(target);
@@ -2101,7 +2103,7 @@ impl Worker<'_> {
         if let Some(existing) = by_output.keys().find(|path| exists(path)) {
             return Err(io::Error::other(format!(
                 "{} already exists",
-                existing.display()
+                crate::path_label(existing)
             )));
         }
         self.progress.total = Some(total);
@@ -2189,9 +2191,11 @@ impl Worker<'_> {
                 Ok(actual) if actual.eq_ignore_ascii_case(digest) => matched += 1,
                 Ok(_) => self
                     .warnings
-                    .push(format!("{}: checksum mismatch", path.display())),
+                    .push(format!("{}: checksum mismatch", crate::path_label(&path))),
                 Err(error) if self.control.cancelled() => return Err(error),
-                Err(error) => self.warnings.push(format!("{}: {error}", path.display())),
+                Err(error) => self
+                    .warnings
+                    .push(format!("{}: {error}", crate::path_label(&path))),
             }
             self.finish_item();
         }

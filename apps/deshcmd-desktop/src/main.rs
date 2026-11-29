@@ -62,7 +62,8 @@ impl Desktop for NativeDesktop {
         Ok(receive)
     }
     fn open(&mut self, path: &Path) -> Result<(), String> {
-        launch::open_file(path).map_err(|error| format!("{}: {error}", path.display()))
+        launch::open_file(path)
+            .map_err(|error| format!("{}: {error}", deshcmd_engine::path_label(path)))
     }
     fn open_terminal(&mut self, directory: &Path) -> Result<(), String> {
         terminal::open(directory)

@@ -8,7 +8,7 @@ use deshcmd_engine::{
 use eframe::egui;
 use egui::{Align, Id, Layout, TextEdit, Ui};
 
-use crate::{Action, App, COPY_PATH_SHORTCUT, FileClipboard, theme::*};
+use crate::{Action, App, COPY_PATH_SHORTCUT, FileClipboard, path_label, submenu, theme::*};
 
 const CONFLICT_RESIZE_GUTTER: f32 = 12.;
 
@@ -110,6 +110,8 @@ pub(crate) struct Dialog {
     title: String,
     description: String,
     primary: String,
+    primary_path: Option<PathBuf>,
+    bookmark_paths: Option<[PathBuf; 2]>,
     secondary: String,
     group: String,
     options: TransferOptions,
@@ -139,6 +141,8 @@ impl Dialog {
             title: title.into(),
             description: String::new(),
             primary: String::new(),
+            primary_path: None,
+            bookmark_paths: None,
             secondary: String::new(),
             group: String::new(),
             options: TransferOptions::default(),
@@ -170,10 +174,49 @@ impl Dialog {
             title,
             paths,
         );
-        dialog.primary = destination.display().to_string();
+        dialog.set_primary_path(destination);
         dialog.description = summarize(&dialog.paths);
         dialog
     }
+
+    fn set_primary_path(&mut self, path: PathBuf) {
+        self.primary = path_label(&path);
+        self.primary_path = Some(path);
+    }
+
+    fn primary_path_input(&self, base: &Path, home: &Path) -> Result<PathBuf, String> {
+        prefilled_input(base, home, &self.primary, self.primary_path.as_deref())
+    }
+
+    fn set_bookmark_paths(&mut self, paths: [PathBuf; 2]) {
+        self.secondary = path_label(&paths[0]);
+        self.description = path_label(&paths[1]);
+        self.bookmark_paths = Some(paths);
+    }
+
+    fn bookmark_path_inputs(
+        &self,
+        base: &Path,
+        home: &Path,
+    ) -> Result<(PathBuf, Option<PathBuf>), String> {
+        let path = |text, index: usize| {
+            prefilled_input(
+                base,
+                home,
+                text,
+                self.bookmark_paths
+                    .as_ref()
+                    .map(|paths| paths[index].as_path()),
+            )
+        };
+        Ok((
+            path(&self.secondary, 0)?,
+            self.flags[0]
+                .then(|| path(&self.description, 1))
+                .transpose()?,
+        ))
+    }
+
     pub fn with_target(mut self, target: Side) -> Self {
         self.target_hint = Some(target);
         self
@@ -181,7 +224,7 @@ impl Dialog {
 
     pub fn pack(side: Side, paths: Vec<PathBuf>, archive: &Path, folder: &Path) -> Self {
         let mut dialog = Self::new(Kind::Pack, Tool::Pack, side, "Add to archive", paths);
-        dialog.primary = archive.display().to_string();
+        dialog.primary = path_label(archive);
         dialog.description = summarize(&dialog.paths);
         dialog.archive_target = Some((archive.to_owned(), folder.to_owned()));
         dialog.pack.update = true;
@@ -298,7 +341,7 @@ pub(crate) fn selection_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>)
         Tool::UnmarkMask,
         actions,
     );
-    ui.menu_button("Match focused item", |ui| {
+    submenu(ui, "Match focused item", |ui| {
         for (label, col) in [
             ("Base name", Column::Name),
             ("Extension", Column::Extension),
@@ -335,7 +378,7 @@ pub(crate) fn selection_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>)
     ] {
         menu_item(ui, side, name, tool, actions);
     }
-    ui.menu_button("Copy information", |ui| {
+    submenu(ui, "Copy information", |ui| {
         let copy_path = format!(
             "Full paths · {}",
             ui.ctx().format_shortcut(&COPY_PATH_SHORTCUT)
@@ -365,7 +408,7 @@ pub(crate) fn tools_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
     menu_item(ui, side, "Settings…", Tool::Settings, actions);
     ui.separator();
     menu_item(ui, side, "Open Terminal · F9", Tool::OpenTerminal, actions);
-    ui.menu_button("Archives", |ui| {
+    submenu(ui, "Archives", |ui| {
         for (name, tool) in [
             ("Browse archive", Tool::BrowseArchive),
             ("Unlock archive…", Tool::UnlockArchive),
@@ -393,7 +436,7 @@ pub(crate) fn tools_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
         Tool::InstallMenuEntry,
         actions,
     );
-    ui.menu_button("Workspace", |ui| {
+    submenu(ui, "Workspace", |ui| {
         cmd(
             ui,
             "Open active path in both panels",
@@ -433,7 +476,7 @@ pub(crate) fn tools_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
             actions,
         );
     });
-    ui.menu_button("Create link", |ui| {
+    submenu(ui, "Create link", |ui| {
         menu_item(ui, side, "Symbolic link…", Tool::Symlink, actions);
         menu_item(ui, side, "Hard link…", Tool::Hardlink, actions);
         if cfg!(windows) {
@@ -566,7 +609,7 @@ impl App {
                         "Unlock archive",
                         vec![archive.file.clone()],
                     );
-                    dialog.description = archive.file.display().to_string();
+                    dialog.description = path_label(&archive.file);
                     Some(dialog)
                 } else {
                     self.notice("Open the archive before unlocking it");
@@ -597,7 +640,7 @@ impl App {
                     .unwrap_or_default()
                     .to_string_lossy();
                 let mut dialog = Dialog::new(Kind::Pack, tool, side, "Pack files", paths.clone());
-                dialog.primary = other.join(format!("{name}.zip")).display().to_string();
+                dialog.set_primary_path(other.join(format!("{name}.zip")));
                 dialog.description = summarize(&paths);
                 Some(dialog)
             }
@@ -643,7 +686,7 @@ impl App {
                     "Extract archive contents",
                     Vec::new(),
                 );
-                dialog.primary = other.display().to_string();
+                dialog.set_primary_path(other);
                 dialog.description = summarize(
                     &archives
                         .iter()
@@ -717,7 +760,7 @@ impl App {
                 if let Err(error) = self.desktop.open_terminal(&base) {
                     self.notice(format!(
                         "Could not open terminal in {}. {error}",
-                        base.display()
+                        path_label(&base)
                     ));
                 }
                 None
@@ -796,10 +839,11 @@ impl App {
                     .collect();
                 let mut dialog = Dialog::new(Kind::Text, tool, side, title, paths);
                 match tool {
-                    Tool::NewFolder => dialog.description = base.display().to_string(),
-                    Tool::NewFile => {
-                        dialog.primary = default_text_filename(&base);
-                        dialog.description = base.display().to_string();
+                    Tool::NewFolder | Tool::NewFile => {
+                        dialog.description = path_label(&base);
+                        if matches!(tool, Tool::NewFile) {
+                            dialog.primary = default_text_filename(&base);
+                        }
                     }
                     Tool::Rename => {
                         dialog.primary = candidate
@@ -808,18 +852,13 @@ impl App {
                             .unwrap_or_default()
                     }
                     Tool::Symlink | Tool::Hardlink | Tool::Shortcut => {
-                        dialog.primary = other
-                            .join(
-                                candidate
-                                    .as_ref()
-                                    .map(|entry| entry.name.as_str())
-                                    .unwrap_or("link"),
-                            )
-                            .display()
-                            .to_string();
-                        if matches!(tool, Tool::Shortcut) {
-                            dialog.primary.push_str(".lnk");
-                        }
+                        let name = candidate.map(|entry| entry.name.as_str()).unwrap_or("link");
+                        let target = if matches!(tool, Tool::Shortcut) {
+                            other.join(format!("{name}.lnk"))
+                        } else {
+                            other.join(name)
+                        };
+                        dialog.set_primary_path(target);
                         dialog.flags[0] = true;
                     }
                     Tool::RenameTab(index) => {
@@ -940,7 +979,7 @@ impl App {
             }
             Tool::Split if tab.single_operand().is_some_and(|entry| !entry.is_dir()) => {
                 let mut dialog = Dialog::new(Kind::Split, tool, side, "Split file", tab.operands());
-                dialog.primary = other.display().to_string();
+                dialog.set_primary_path(other);
                 dialog.numeric = "64".into();
                 dialog.description = summarize(&dialog.paths);
                 Some(dialog)
@@ -978,7 +1017,7 @@ impl App {
                     "Calculate checksums",
                     tab.operands(),
                 );
-                dialog.primary = base.join("checksums.blake3").display().to_string();
+                dialog.set_primary_path(base.join("checksums.blake3"));
                 dialog.description = summarize(&dialog.paths);
                 Some(dialog)
             }
@@ -1180,19 +1219,19 @@ impl App {
                     vec![base.clone()],
                 );
                 dialog.primary = engine::display_name(&base);
-                dialog.secondary = base.display().to_string();
-                dialog.description = other.display().to_string();
+                let mut paths = [base, other];
                 if let Tool::EditBookmark(index) = tool
                     && let Some(bookmark) = self.engine.settings.bookmarks.get(index)
                 {
                     dialog.primary.clone_from(&bookmark.name);
-                    dialog.secondary = bookmark.path.display().to_string();
+                    paths[0].clone_from(&bookmark.path);
                     dialog.group.clone_from(&bookmark.group);
                     if let Some(path) = &bookmark.opposite {
-                        dialog.description = path.display().to_string();
+                        paths[1].clone_from(path);
                         dialog.flags[0] = true;
                     }
                 }
+                dialog.set_bookmark_paths(paths);
                 Some(dialog)
             }
             Tool::FolderInOtherPane => {
@@ -1286,12 +1325,12 @@ impl App {
                     });
                     for path in &job.paths.items {
                         items.push('\n');
-                        items.push_str(&path.to_string_lossy());
+                        items.push_str(&path_label(path));
                     }
                     sections.push(items);
                 }
                 if let Some(destination) = &job.paths.destination {
-                    sections.push(format!("Destination\n{}", destination.display()));
+                    sections.push(format!("Destination\n{}", path_label(destination)));
                 }
                 if !job.message.is_empty() {
                     sections.push(job.message.clone());
@@ -1453,7 +1492,7 @@ impl App {
             Outcome::Browse => {
                 let initial = self.engine.tab(dialog.side).base();
                 if let Some(path) = self.desktop.pick_directory(initial, "Choose destination") {
-                    dialog.primary = path.display().to_string();
+                    dialog.set_primary_path(path);
                 }
                 self.dialog = Some(dialog);
             }
@@ -1752,21 +1791,21 @@ impl App {
     ) -> Result<bool, String> {
         let side = dialog.side;
         let tab = self.engine.tab(side);
-        let path = |text: &str| absolute_input(tab.base(), &self.engine.home, text);
         let (paths, message) = match dialog.kind {
             Kind::Transfer | Kind::Split => (
-                vec![path(&dialog.primary)?],
+                vec![dialog.primary_path_input(tab.base(), &self.engine.home)?],
                 "Choose an existing destination folder",
             ),
             Kind::Bookmark => {
                 if dialog.primary.trim().is_empty() {
                     return Err("Enter a bookmark name".into());
                 }
-                let mut paths = vec![path(&dialog.secondary)?];
-                if dialog.flags[0] {
-                    paths.push(path(&dialog.description)?);
-                }
-                (paths, "Choose existing bookmark folders")
+                let (path, opposite) =
+                    dialog.bookmark_path_inputs(tab.base(), &self.engine.home)?;
+                (
+                    std::iter::once(path).chain(opposite).collect(),
+                    "Choose existing bookmark folders",
+                )
             }
             _ => return Ok(false),
         };
@@ -1804,7 +1843,6 @@ impl App {
             side,
             paths,
             primary,
-            secondary,
             group,
             options,
             algorithm,
@@ -1816,7 +1854,7 @@ impl App {
         } = dialog;
         let side = *side;
         let base = self.engine.tab(side).base();
-        let path_input = |text: &str| absolute_input(base, &self.engine.home, text);
+        let path_input = || dialog.primary_path_input(base, &self.engine.home);
         let item = || {
             paths
                 .first()
@@ -1858,7 +1896,7 @@ impl App {
                 }
                 let (output, folder) = match &dialog.archive_target {
                     Some(target) => target.clone(),
-                    None => (path_input(primary)?, PathBuf::new()),
+                    None => (path_input()?, PathBuf::new()),
                 };
                 queue(Operation::Archive(ArchiveOperation::Pack {
                     paths: paths.clone(),
@@ -1873,7 +1911,7 @@ impl App {
                 }
                 queue(Operation::Archive(ArchiveOperation::Extract {
                     sources: dialog.archives.clone(),
-                    destination: path_input(primary)?,
+                    destination: path_input()?,
                     options: dialog.extract.clone(),
                 }))
             }
@@ -1894,7 +1932,11 @@ impl App {
                     {
                         return Err("Enter a folder name or a relative path of new folders".into());
                     }
-                    queue(Operation::Mkdir(base.join(relative)))
+                    Action::Command(Command::CreateFolder {
+                        side,
+                        path: base.join(relative),
+                        hold: held,
+                    })
                 }
                 Tool::NewFile => Action::Command(Command::CreateFile {
                     side,
@@ -1908,13 +1950,13 @@ impl App {
                 }
                 Tool::Symlink | Tool::Hardlink => queue(Operation::Link {
                     source: item()?,
-                    target: path_input(primary)?,
+                    target: path_input()?,
                     symbolic: matches!(tool, Tool::Symlink),
                     relative: flags[0],
                 }),
                 Tool::Shortcut => {
                     let source = item()?;
-                    let target = path_input(primary)?;
+                    let target = path_input()?;
                     self.desktop.shortcut(&target, &source)?;
                     self.engine.dispatch(Command::Refresh);
                     self.notice("Created Windows shortcut");
@@ -1936,7 +1978,7 @@ impl App {
                 _ => unreachable!(),
             },
             Kind::Transfer => {
-                let destination = path_input(primary)?;
+                let destination = path_input()?;
                 queue(Operation::Transfer {
                     paths: paths.clone(),
                     destination,
@@ -1996,7 +2038,7 @@ impl App {
                     .ok()
                     .filter(|value| *value > 0)
                     .ok_or("Enter a positive part size or count")?;
-                let destination = path_input(primary)?;
+                let destination = path_input()?;
                 queue(Operation::Split {
                     source: item()?,
                     destination,
@@ -2006,14 +2048,14 @@ impl App {
             }
             Kind::Combine => queue(Operation::Combine {
                 paths: paths.clone(),
-                output: path_input(primary)?,
+                output: path_input()?,
             }),
             Kind::Hash => queue(Operation::Hash {
                 paths: paths.clone(),
                 algorithm: *algorithm,
                 mode: *manifest,
                 output: if *manifest == ManifestMode::Single {
-                    path_input(primary)?
+                    path_input()?
                 } else {
                     base.join("checksums")
                 },
@@ -2052,14 +2094,11 @@ impl App {
                 if primary.trim().is_empty() {
                     return Err("Enter a bookmark name".into());
                 }
-                let path = path_input(secondary)?;
-                let other = flags[0]
-                    .then(|| path_input(&dialog.description))
-                    .transpose()?;
+                let (path, opposite) = dialog.bookmark_path_inputs(base, &self.engine.home)?;
                 let bookmark = Bookmark {
                     name: primary.trim().to_owned(),
                     path,
-                    opposite: other,
+                    opposite,
                     group: group.trim().to_owned(),
                 };
                 Action::Command(if let Tool::EditBookmark(index) = tool {
@@ -2125,6 +2164,7 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
         paths,
         description,
         primary,
+        primary_path,
         secondary,
         group,
         options,
@@ -2147,7 +2187,7 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
     match kind {
         Kind::Pack => {
             if let Some((archive, folder)) = archive_target {
-                ui.label(archive.join(folder).display().to_string());
+                ui.label(path_label(&archive.join(folder)));
             } else {
                 field(ui, "Archive path and extension", primary, focus);
                 ui.checkbox(&mut pack.update, "Update existing archive");
@@ -2415,7 +2455,7 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
                                 }
                             });
                             ui.label(label(engine::display_name(path), 13., TEXT))
-                                .on_hover_text(path.display().to_string());
+                                .on_hover_text(path_label(path));
                         });
                     }
                 });
@@ -2427,8 +2467,15 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
             let previous = *checksum;
             algorithm(ui, checksum);
             if previous != *checksum && primary.ends_with(previous.extension()) {
-                let next = Path::new(primary).with_extension(checksum.extension());
-                *primary = next.display().to_string();
+                if let Some(path) = primary_path
+                    && *primary == path_label(path)
+                {
+                    path.set_extension(checksum.extension());
+                    *primary = path_label(path);
+                } else {
+                    let next = Path::new(primary).with_extension(checksum.extension());
+                    *primary = next.to_string_lossy().into_owned();
+                }
             }
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(manifest, ManifestMode::Single, "Single manifest");
@@ -2688,7 +2735,7 @@ fn conflict_item(
         "folder"
     };
     ui.label(label(format!("{role} {kind}"), 13., TEXT).strong());
-    let full_path = path.display().to_string();
+    let full_path = path_label(path);
     ui.add(egui::Label::new(label(engine::display_name(path), 15., TEXT)).truncate())
         .on_hover_text(&full_path);
     if let Some(parent) = path.parent() {
@@ -2696,7 +2743,7 @@ fn conflict_item(
             Ok(relative) => Path::new("~").join(relative),
             Err(_) => parent.to_path_buf(),
         };
-        ui.add(egui::Label::new(label(directory.display().to_string(), 12., MUTED)).truncate())
+        ui.add(egui::Label::new(label(path_label(&directory), 12., MUTED)).truncate())
             .on_hover_text(&full_path);
     }
     let modified = format!("Modified {}", metadata_date(metadata.modified));
@@ -2755,8 +2802,22 @@ fn summarize(paths: &[PathBuf]) -> String {
         names
     }
 }
+fn prefilled_input(
+    base: &Path,
+    home: &Path,
+    text: &str,
+    path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = path
+        && text == path_label(path)
+    {
+        return Ok(path.to_path_buf());
+    }
+    absolute_input(base, home, text)
+}
+
 pub(crate) fn absolute_input(base: &Path, home: &Path, input: &str) -> Result<PathBuf, String> {
-    let input = input.trim();
+    let input = path_input_text(input);
     if input.is_empty() {
         return Err("Enter a path".into());
     }
@@ -2768,6 +2829,14 @@ pub(crate) fn absolute_input(base: &Path, home: &Path, input: &str) -> Result<Pa
     } else {
         base.join(path)
     })
+}
+
+pub(crate) fn path_input_text(input: &str) -> &str {
+    if cfg!(windows) && input.starts_with(r"\\?\") {
+        input
+    } else {
+        input.trim()
+    }
 }
 fn default_text_filename(base: &Path) -> String {
     let mut name = String::from("untitled.txt");
@@ -2791,12 +2860,9 @@ fn filename(input: &str) -> Result<&Path, String> {
 }
 fn combine_dialog(side: Side, other: &Path, parts: Vec<PathBuf>) -> Dialog {
     let filename = parts[0].file_stem().unwrap_or_default().to_string_lossy();
-    let output = other
-        .join(format!("{filename}.joined"))
-        .display()
-        .to_string();
+    let output = other.join(format!("{filename}.joined"));
     let mut dialog = Dialog::new(Kind::Combine, Tool::Combine, side, "Combine files", parts);
-    dialog.primary = output;
+    dialog.set_primary_path(output);
     dialog
 }
 
@@ -2814,7 +2880,7 @@ fn describe(entry: &Entry) -> String {
     let mut output = format!(
         "{}\n{}\n\nType  {}\nPermissions  {}\nSize  {} bytes",
         entry.name,
-        entry.path.display(),
+        path_label(&entry.path),
         entry.kind.label(),
         entry.attributes,
         entry.size
@@ -2886,9 +2952,13 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        app.engine
-            .dispatch(Command::Select(Side::Left, first, engine::Select::Focus));
+        app.engine.dispatch(Command::Select(
+            Side::Left,
+            first.clone(),
+            engine::Select::Focus,
+        ));
         app.invoke(Side::Left, Tool::Delete, &ctx);
+        assert_eq!(app.dialog.as_ref().unwrap().description, "first.txt");
         app.dialog.as_mut().unwrap().flags[0] = true;
         draw_dialog(&mut app, &ctx, None);
         draw_dialog(&mut app, &ctx, Some(egui::Key::Enter));
@@ -2905,6 +2975,14 @@ mod tests {
         assert_eq!(app.engine.jobs.len(), 1);
         assert!(!app.engine.settings.confirm_delete);
         assert!(app.engine.settings.confirm_trash);
+        app.invoke(Side::Left, Tool::JobDetails(app.engine.jobs[0].id), &ctx);
+        assert!(
+            app.dialog
+                .take()
+                .unwrap()
+                .description
+                .starts_with(&format!("Items\n{}", path_label(&first)))
+        );
 
         app.engine
             .dispatch(Command::Select(Side::Left, second, engine::Select::Focus));

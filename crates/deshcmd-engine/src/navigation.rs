@@ -82,7 +82,7 @@ fn validate_path(path: &Path, cancel: &Cancellation) -> io::Result<Location> {
     }
     Err(io::Error::other(format!(
         "{} is unavailable or is not a directory",
-        path.display()
+        crate::path_label(path)
     )))
 }
 
@@ -438,7 +438,7 @@ impl Engine {
                 tab.cursor_position = None;
                 self.notice = Some(format!(
                     "Search result is unavailable or excluded: {}",
-                    path.display()
+                    crate::path_label(&path)
                 ));
             }
         }
@@ -467,7 +467,7 @@ impl Engine {
                 if !options.shown_name(&display_name(&path), hidden) {
                     self.notice = Some(format!(
                         "Search result is excluded by panel visibility settings: {}",
-                        path.display()
+                        crate::path_label(&path)
                     ));
                     return;
                 }

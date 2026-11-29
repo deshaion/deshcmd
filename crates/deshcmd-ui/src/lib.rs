@@ -2,6 +2,7 @@ mod about;
 mod dialogs;
 mod find_files;
 mod folder_sizes;
+mod loading;
 mod panes;
 mod previews;
 mod probes;
@@ -23,7 +24,8 @@ use eframe::egui;
 use egui::{Align, Id, Key, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
 
 use dialogs::{Dialog, Tool};
-use panes::PanelUi;
+use engine::path_label;
+use panes::{FilterPanelState, PanelUi};
 use previews::Previews;
 use theme::*;
 pub use updates::{DesktopUpdate, UpdateCheck};
@@ -32,6 +34,34 @@ const COPY_PATH_SHORTCUT: egui::KeyboardShortcut = egui::KeyboardShortcut::new(
     egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
     Key::C,
 );
+
+fn toolbar_menu(ui: &mut Ui, title: &str, add_items: impl FnOnce(&mut Ui)) {
+    let button = ui.button(title);
+    egui::Popup::menu(&button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            let available_height = ui.ctx().content_rect().bottom() - button.rect.bottom();
+            scroll_menu(ui, available_height, add_items);
+        });
+}
+
+fn submenu(ui: &mut Ui, title: &str, add_items: impl FnOnce(&mut Ui)) {
+    ui.menu_button(title, |ui| {
+        // Egui can shift a submenu vertically to fit it anywhere in the window.
+        let available_height = ui.ctx().content_rect().height();
+        scroll_menu(ui, available_height, add_items);
+    });
+}
+
+fn scroll_menu(ui: &mut Ui, available_height: f32, add_items: impl FnOnce(&mut Ui)) {
+    let margin = egui::Frame::popup(ui.style()).total_margin().sum().y;
+    let max_height = (available_height - margin).max(1.);
+    // ScrollArea also uses the Ui's height, which starts at the popup's cached size.
+    ui.set_max_height(max_height);
+    egui::ScrollArea::vertical()
+        .min_scrolled_height(1.)
+        .show(ui, add_items);
+}
 
 #[derive(Clone)]
 pub struct Place {
@@ -83,6 +113,7 @@ enum Action {
     },
     Path(Side, PathBuf),
     ToggleQuick(Side),
+    CloseFilter(Side),
     ShowQueue,
     ClipboardText(String),
     Eject(PathBuf),
@@ -101,7 +132,6 @@ struct Interface {
     panes: [PanelUi; 2],
     queue: bool,
     tree: bool,
-    show_inline_filter: bool,
     show_places: bool,
     show_bottom_bar: bool,
     ui_font: UiFont,
@@ -170,6 +200,21 @@ impl App {
             .storage
             .and_then(|storage| eframe::get_value(storage, "panel_display"))
             .unwrap_or_default();
+        let persistent_filters: [bool; 2] = context
+            .storage
+            .and_then(|storage| {
+                eframe::get_value(storage, "persistent_inline_filters").or_else(|| {
+                    eframe::get_value(storage, "show_inline_filter").map(|visible| [visible; 2])
+                })
+            })
+            .unwrap_or([true; 2]);
+        let panes = persistent_filters.map(|visible| {
+            let mut pane = PanelUi::default();
+            if visible {
+                pane.filter_panel = FilterPanelState::Persistent;
+            }
+            pane
+        });
         let settings = if fresh {
             Settings::default()
         } else {
@@ -194,10 +239,7 @@ impl App {
                 tree,
                 alternate_columns,
                 ui_font,
-                show_inline_filter: context
-                    .storage
-                    .and_then(|storage| eframe::get_value(storage, "show_inline_filter"))
-                    .unwrap_or(true),
+                panes,
                 show_places: context
                     .storage
                     .and_then(|storage| eframe::get_value(storage, "show_places"))
@@ -375,6 +417,12 @@ impl App {
                     Some(side)
                 }
             }
+            Action::CloseFilter(side) => {
+                self.close_inline_filter(side);
+                ctx.memory_mut(|memory| memory.stop_text_input());
+                self.engine.dispatch(Command::Focus(side));
+                ctx.request_repaint();
+            }
             Action::ClipboardText(text) => {
                 if text.is_empty() {
                     self.notice("There are no items to copy");
@@ -398,6 +446,18 @@ impl App {
                 }
             }
         }
+    }
+
+    fn persistent_inline_filters(&self) -> [bool; 2] {
+        Side::ALL.map(|side| {
+            self.interface.panes[side.index()].filter_panel == FilterPanelState::Persistent
+        })
+    }
+
+    fn close_inline_filter(&mut self, side: Side) {
+        self.interface.panes[side.index()].close_filter();
+        self.engine
+            .dispatch(Command::Filter(side, engine::MatchOptions::filename("")));
     }
 
     fn notice(&mut self, message: impl Into<String>) {
@@ -436,18 +496,17 @@ impl App {
             Layout::left_to_right(Align::Center),
         );
         toolbar.spacing_mut().item_spacing.x = 5.;
-        toolbar.menu_button("File", |ui| dialogs::file_menu(ui, side, actions));
-        toolbar.menu_button("Select", |ui| dialogs::selection_menu(ui, side, actions));
-        toolbar.menu_button("View", |ui| self.view_menu(ui, side, actions));
-        toolbar.menu_button("Tools", |ui| {
-            let bottom_margin = egui::Frame::menu(ui.style()).total_margin().bottom;
-            let available_height =
-                ui.ctx().content_rect().bottom() - ui.cursor().top() - bottom_margin;
-            egui::ScrollArea::vertical()
-                .max_height(available_height.max(1.))
-                .show(ui, |ui| dialogs::tools_menu(ui, side, actions));
+        toolbar_menu(&mut toolbar, "File", |ui| {
+            dialogs::file_menu(ui, side, actions)
         });
-        toolbar.menu_button("Help", |ui| {
+        toolbar_menu(&mut toolbar, "Select", |ui| {
+            dialogs::selection_menu(ui, side, actions)
+        });
+        toolbar_menu(&mut toolbar, "View", |ui| self.view_menu(ui, side, actions));
+        toolbar_menu(&mut toolbar, "Tools", |ui| {
+            dialogs::tools_menu(ui, side, actions)
+        });
+        toolbar_menu(&mut toolbar, "Help", |ui| {
             if self.desktop.supports_updates() && ui.button("Check for Updates…").clicked() {
                 actions.push(Action::CheckForUpdates);
                 ui.close();
@@ -578,6 +637,20 @@ impl App {
             actions.push(Action::ToggleQuick(side));
             ui.close();
         }
+        let pane = &mut self.interface.panes[side.index()];
+        let covered = self.interface.quick == Some(side.other());
+        let visible = pane.filter_panel != FilterPanelState::Hidden && !covered;
+        if ui.selectable_label(visible, "Inline filter").clicked() {
+            if visible {
+                actions.push(Action::CloseFilter(side));
+            } else {
+                if covered {
+                    self.interface.quick = None;
+                }
+                pane.filter_panel = FilterPanelState::Persistent;
+            }
+            ui.close();
+        }
         if ui
             .selectable_label(self.interface.tree, "Directory tree")
             .clicked()
@@ -631,15 +704,7 @@ impl App {
                 ui.label(label("PLACES", 11., MUTED).strong());
                 ui.add_space(3.);
                 let home = self.engine.home.clone();
-                if place(
-                    ui,
-                    Icon::Home,
-                    "Home",
-                    &home.display().to_string(),
-                    current == home,
-                )
-                .clicked()
-                {
+                if place(ui, Icon::Home, "Home", &path_label(&home), current == home).clicked() {
                     actions.push(Action::Path(side, home));
                 }
                 for entry in self.places.iter().filter(|entry| !entry.drive) {
@@ -650,7 +715,7 @@ impl App {
                         ui,
                         Icon::Folder,
                         &entry.name,
-                        &entry.path.display().to_string(),
+                        &path_label(&entry.path),
                         current == entry.path,
                     )
                     .clicked()
@@ -692,7 +757,7 @@ impl App {
                         ui,
                         Icon::Star,
                         &entry.name,
-                        &entry.path.display().to_string(),
+                        &path_label(&entry.path),
                         current == entry.path,
                     );
                     if response.clicked() {
@@ -716,7 +781,7 @@ impl App {
                         ui,
                         Icon::Drive,
                         &entry.name,
-                        &entry.path.display().to_string(),
+                        &path_label(&entry.path),
                         current == entry.path,
                     );
                     if response.clicked() {
@@ -944,7 +1009,7 @@ impl App {
                                 )
                                 .desired_width(45.),
                             )
-                            .on_hover_text(&job.progress.current);
+                            .on_hover_text(path_label(Path::new(&job.progress.current)));
                         }
                         if !job.paths.items.is_empty()
                             || job.paths.destination.is_some()
@@ -1161,14 +1226,40 @@ impl App {
             self.interface.panes[side.index()].focus_filter();
             return;
         }
-        if ctx.memory(|memory| memory.has_focus(panes::filter_id(side))) && just(Key::Escape) {
-            self.interface.panes[side.index()].close_filter();
-            ctx.memory_mut(|memory| memory.surrender_focus(panes::filter_id(side)));
-            actions.push(Action::Command(Command::Filter(
-                side,
-                engine::MatchOptions::filename(""),
-            )));
-            return;
+        if ctx.input(|input| input.key_pressed(Key::Escape)) {
+            let (filter_input, path_input) = ctx.memory(|memory| {
+                // egui releases focus on Escape before app keyboard handling runs.
+                let was_focused = |id| memory.has_focus(id) || memory.had_focus_last_frame(id);
+                (
+                    Side::ALL
+                        .into_iter()
+                        .find(|&side| was_focused(panes::filter_id(side))),
+                    Side::ALL
+                        .into_iter()
+                        .any(|side| was_focused(panes::path_id(side))),
+                )
+            });
+            let temporary_list = !editing
+                && !path_input
+                && self.interface.quick != Some(side.other())
+                && self.interface.panes[side.index()].filter_panel == FilterPanelState::Temporary;
+            if let Some(target) = filter_input.or(temporary_list.then_some(side))
+                && exact(egui::Modifiers::NONE, Key::Escape)
+            {
+                if self.interface.panes[target.index()].filter_panel == FilterPanelState::Temporary
+                {
+                    if filter_input.is_none()
+                        && self.engine.tab(side).pending_navigation().is_some()
+                    {
+                        actions.push(Action::Command(Command::CancelNavigation(side)));
+                    }
+                    actions.push(Action::CloseFilter(target));
+                } else {
+                    ctx.memory_mut(|memory| memory.surrender_focus(panes::filter_id(target)));
+                    actions.push(Action::Command(Command::Focus(target)));
+                }
+                return;
+            }
         }
         if editing {
             return;
@@ -1459,7 +1550,14 @@ impl App {
         );
         let queue_gap = 11.;
         let min_queue_height = 61. + queue_gap;
-        let min_stacked_height = 2. * panes::MIN_HEIGHT + gap;
+        let [left_min, right_min] = Side::ALL.map(|side| {
+            if self.interface.quick == Some(side.other()) {
+                panes::MIN_HEIGHT
+            } else {
+                self.interface.panes[side.index()].min_height()
+            }
+        });
+        let min_stacked_height = left_min + right_min + gap;
         let queue_space = if self.interface.queue {
             min_queue_height
         } else {
@@ -1472,7 +1570,7 @@ impl App {
             let pane_space = if stacked {
                 min_stacked_height
             } else {
-                panes::MIN_HEIGHT
+                left_min.max(right_min)
             };
             preferred.min((workspace.height() - pane_space).max(0.))
         } else {
@@ -1490,9 +1588,7 @@ impl App {
         let ratio = self.engine.settings.split.clamp(0.25, 0.75);
         let (panel1, divider, panel2) = if stacked {
             let pane_height = (body.height() - gap).max(0.);
-            let min_height = panes::MIN_HEIGHT.min(pane_height / 2.);
-            let split =
-                body.top() + (pane_height * ratio).clamp(min_height, pane_height - min_height);
+            let split = body.top() + (pane_height * ratio).clamp(left_min, pane_height - right_min);
             (
                 Rect::from_min_max(body.min, pos2(body.right(), split)),
                 Rect::from_min_max(pos2(body.left(), split), pos2(body.right(), split + gap)),
@@ -1586,7 +1682,6 @@ impl App {
                 space,
                 columns: column_set,
                 show_modified_time: self.engine.settings.show_modified_time,
-                show_inline_filter: self.interface.show_inline_filter,
                 double_click_new_tab: self.engine.settings.double_click_new_tab,
                 show_file_tooltips: !self.interface.hide_file_tooltips,
                 reveal_cursor: self.interface.focus_scroll == Some(side) || cursor_restored,
@@ -1642,7 +1737,7 @@ fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
         return;
     }
     ui.horizontal(|ui| {
-        let path_label = |ui: &mut Ui, path: &Path, more: usize, width: f32| {
+        let draw_path = |ui: &mut Ui, path: &Path, more: usize, width: f32| {
             let mut summary = engine::display_name(path);
             if more > 0 {
                 summary.push_str(&format!(" +{more}"));
@@ -1651,7 +1746,7 @@ fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
             {
-                summary.push_str(&format!(" · {}", parent.display()));
+                summary.push_str(&format!(" · {}", path_label(parent)));
             }
             let width = width.max(0.);
             ui.allocate_ui_with_layout(
@@ -1660,7 +1755,7 @@ fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
                 |ui| {
                     ui.set_min_width(width);
                     ui.add(egui::Label::new(label(summary, 12., SUB)).truncate())
-                        .on_hover_text(path.display().to_string());
+                        .on_hover_text(path_label(path));
                 },
             );
         };
@@ -1671,13 +1766,13 @@ fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
             } else {
                 width
             };
-            path_label(ui, item, paths.items.len() - 1, width);
+            draw_path(ui, item, paths.items.len() - 1, width);
         }
         if let Some(destination) = destination {
             if item.is_some() {
                 ui.label(label("To", 12., MUTED));
             }
-            path_label(ui, destination, 0, ui.available_width());
+            draw_path(ui, destination, 0, ui.available_width());
         }
     });
 }
@@ -1821,8 +1916,8 @@ impl eframe::App for App {
         eframe::set_value(storage, "find_templates", &self.find_files.templates);
         eframe::set_value(
             storage,
-            "show_inline_filter",
-            &self.interface.show_inline_filter,
+            "persistent_inline_filters",
+            &self.persistent_inline_filters(),
         );
         eframe::set_value(storage, "show_places", &self.interface.show_places);
         eframe::set_value(storage, "show_bottom_bar", &self.interface.show_bottom_bar);

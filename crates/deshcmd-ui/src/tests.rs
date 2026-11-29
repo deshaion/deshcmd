@@ -3,6 +3,8 @@ use eframe::App as _;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+mod filter_panel;
+
 #[derive(Default)]
 pub(super) struct DesktopState {
     supports_updates: bool,
@@ -139,6 +141,136 @@ fn update_item_is_visible_in_help_in_a_short_window() {
 }
 
 #[test]
+fn toolbar_menus_scroll_only_when_their_items_do_not_fit() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().to_path_buf();
+    let ctx = egui::Context::default();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &creation,
+        Box::new(TestDesktop::default()),
+        path.clone(),
+        [path.clone(), path],
+        true,
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |height, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., height))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let visible_label = |shapes: &[egui::epaint::ClippedShape], label: &str| {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                shape.clip_rect.contains_rect(bounds).then_some(bounds)
+            }
+            _ => None,
+        })
+    };
+    let wheel = |delta, phase| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(0., delta),
+        source: egui::MouseWheelSource::Wheel,
+        phase,
+        modifiers: egui::Modifiers::NONE,
+    };
+
+    for (menu, first, last) in [
+        ("Tools", "Settings…", "Wipe files…"),
+        ("File", "New folder · F7", "Quit"),
+        ("Select", "Mark all · Ctrl+A", "Filter Options…"),
+        ("View", "Details", "Refresh · Ctrl+R"),
+        ("Help", "Keyboard shortcuts · F1", "About DeshCmd"),
+    ] {
+        let tall = 900.;
+        let short = 220.;
+        let button = visible_label(&draw(tall, vec![]), menu).unwrap().center();
+        draw(tall, vec![egui::Event::PointerMoved(button)]);
+        for pressed in [true, false] {
+            draw(
+                tall,
+                vec![egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+        }
+
+        let full = draw(tall, vec![]);
+        assert!(visible_label(&full, last).is_some(), "{menu} should fit");
+        let first_in_full = visible_label(&full, first).unwrap();
+        draw(
+            tall,
+            vec![egui::Event::PointerMoved(first_in_full.center())],
+        );
+        draw(tall, vec![wheel(-1_000., egui::TouchPhase::Move)]);
+        assert_eq!(
+            visible_label(&draw(tall, vec![]), first),
+            Some(first_in_full)
+        );
+        draw(tall, vec![wheel(0., egui::TouchPhase::End)]);
+
+        if menu != "Help" {
+            draw(short, vec![]);
+            let compact = draw(short, vec![]);
+            let first_in_compact = visible_label(&compact, first).unwrap();
+            assert!(
+                first_in_compact.top() > button.y,
+                "{menu} should stay below its button"
+            );
+            assert!(
+                visible_label(&compact, last).is_none(),
+                "{menu} should overflow"
+            );
+            draw(
+                short,
+                vec![egui::Event::PointerMoved(first_in_compact.center())],
+            );
+            draw(short, vec![wheel(-1_000., egui::TouchPhase::Move)]);
+            let mut scrolled = false;
+            for _ in 0..4 {
+                scrolled |= visible_label(&draw(short, vec![]), last).is_some();
+            }
+            assert!(scrolled, "{menu} should scroll to {last}");
+            draw(short, vec![wheel(0., egui::TouchPhase::End)]);
+        } else {
+            assert!(visible_label(&draw(short, vec![]), last).is_some());
+        }
+
+        draw(tall, vec![]);
+        let expanded = draw(tall, vec![]);
+        assert!(
+            visible_label(&expanded, first).is_some(),
+            "{menu} should reset after growing"
+        );
+        assert!(
+            visible_label(&expanded, last).is_some(),
+            "{menu} should fit after growing"
+        );
+        draw(
+            tall,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+}
+
+#[test]
 fn escape_dismisses_an_update_check_and_ignores_its_result() {
     let root = tempfile::tempdir().unwrap();
     let ctx = egui::Context::default();
@@ -260,7 +392,7 @@ fn panel_navigation_and_preview_shortcuts() {
     let ctrl = egui::Modifiers::CTRL;
     let alt = egui::Modifiers::ALT;
 
-    app.interface.show_inline_filter = false;
+    app.interface.panes[side.index()].filter_panel = FilterPanelState::Hidden;
     press(&mut app, &mut frame, Key::F, ctrl);
     draw(&mut app, &mut frame, Vec::new());
     assert!(app.dialog.is_none());
@@ -436,7 +568,7 @@ fn panel_navigation_and_preview_shortcuts() {
     );
     time.set(time.get() + 1.);
     draw(&mut app, &mut frame, vec![]);
-    let path_hint = folder.display().to_string();
+    let path_hint = path_label(&folder);
     assert!(frame_contains(
         &draw(&mut app, &mut frame, vec![]),
         &path_hint
@@ -483,8 +615,9 @@ fn panel_navigation_and_preview_shortcuts() {
     assert!(launches.try_recv().is_err());
     press(&mut app, &mut frame, Key::ArrowUp, plain);
 
-    ctx.memory_mut(|memory| memory.request_focus(panes::filter_id(side)));
+    press(&mut app, &mut frame, Key::F, ctrl);
     draw(&mut app, &mut frame, vec![]);
+    assert!(ctx.memory(|memory| memory.has_focus(panes::filter_id(side))));
     press(&mut app, &mut frame, Key::ArrowLeft, plain);
     press(&mut app, &mut frame, Key::ArrowDown, plain);
     assert_eq!(app.engine.tab(side).base(), source);
@@ -534,7 +667,8 @@ fn panel_navigation_and_preview_shortcuts() {
     press(&mut app, &mut frame, Key::Tab, plain);
     assert_eq!(app.engine.settings.active, side);
 
-    press(&mut app, &mut frame, Key::L, egui::Modifiers::COMMAND);
+    let shapes = press(&mut app, &mut frame, Key::L, egui::Modifiers::COMMAND);
+    assert!(frame_contains(&shapes, &path_label(&parent)));
     let path_field = panes::path_id(side);
     assert!(ctx.memory(|memory| memory.has_focus(path_field)));
     let pos = ctx.read_response(path_field).unwrap().rect.center() + vec2(0., 60.);
@@ -807,7 +941,7 @@ fn app_storage_restores_workspace_and_independent_display_preferences() {
     app.engine.settings.stacked = true;
     app.interface.tree = true;
     app.interface.alternate_columns = [true, false];
-    app.interface.show_inline_filter = false;
+    app.interface.panes[Side::Right.index()].filter_panel = FilterPanelState::Hidden;
     app.interface.show_places = false;
     app.interface.show_bottom_bar = false;
     app.interface.ui_font = theme::UiFont::DejaVuSansMono;
@@ -830,7 +964,7 @@ fn app_storage_restores_workspace_and_independent_display_preferences() {
     assert_eq!(restored.engine.tab(Side::Right).title(), "Saved tab");
     assert!(restored.interface.tree);
     assert_eq!(restored.interface.alternate_columns, [true, false]);
-    assert!(!restored.interface.show_inline_filter);
+    assert_eq!(restored.persistent_inline_filters(), [true, false]);
     assert!(!restored.interface.show_places);
     assert!(!restored.interface.show_bottom_bar);
     assert!(restored.interface.ui_font == theme::UiFont::DejaVuSansMono);
@@ -965,7 +1099,7 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     let shapes = draw(&mut app);
     assert!(frame_contains(&shapes, "Operations"));
     assert!(frame_contains(&shapes, "25%"));
-    let right_summary = format!("right · {}", right.parent().unwrap().display());
+    let right_summary = format!("right · {}", path_label(right.parent().unwrap()));
     assert!(frame_contains(&shapes, &right_summary));
     assert!(!frame_contains(&shapes, "Calculate size · On hold"));
     app.interface.queue = false;
@@ -1165,7 +1299,7 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     assert!(frame_contains(&shapes, "1 skipped"));
     assert!(frame_contains(
         &shapes,
-        &format!("shared.txt · {}", source.parent().unwrap().display())
+        &format!("shared.txt · {}", path_label(source.parent().unwrap()))
     ));
     assert!(frame_contains(&shapes, &right_summary));
     app.invoke(Side::Right, Tool::JobDetails(id), &ctx);
@@ -1173,11 +1307,11 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     let shapes = draw(&mut app);
     assert!(frame_contains(
         &shapes,
-        &format!("Sources\n{}", source.display())
+        &format!("Sources\n{}", path_label(&source))
     ));
     assert!(frame_contains(
         &shapes,
-        &format!("Destination\n{}", right.display())
+        &format!("Destination\n{}", path_label(&right))
     ));
 
     app.dialog = None;
@@ -1355,7 +1489,7 @@ fn quick_view_changes_between_a_large_log_image_and_unavailable_file() {
                 assert!(
                     Instant::now() < deadline,
                     "Quick View timed out for {}",
-                    path.display()
+                    path_label(path)
                 );
                 std::thread::sleep(Duration::from_millis(2));
             }

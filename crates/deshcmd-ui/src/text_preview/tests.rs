@@ -63,7 +63,7 @@ fn large_text_preview_scrolls_and_loads_a_window_at_the_end() {
     std::fs::write(&path, &log).unwrap();
     let mut file = entry(path, log.len() as u64);
     let ctx = egui::Context::default();
-    let mut view = LargeTextView::new(&file, ctx.clone());
+    let mut view = LargeTextView::new(&file, ctx.clone(), None);
     assert!(view.matches(&file));
     file.modified = Some(SystemTime::UNIX_EPOCH);
     assert!(!view.matches(&file));
@@ -116,7 +116,7 @@ fn missing_file_switches_preview_to_a_read_error() {
     let fixture = tempfile::tempdir().unwrap();
     let file = entry(fixture.path().join("missing"), 50_000);
     let ctx = egui::Context::default();
-    let mut view = LargeTextView::new(&file, ctx.clone());
+    let mut view = LargeTextView::new(&file, ctx.clone(), None);
     render_until(&mut view, &ctx, |view| view.failed);
     assert!(view.window.is_none());
     draw(&mut view, &ctx, Vec::new());

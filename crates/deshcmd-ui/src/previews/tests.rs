@@ -68,6 +68,44 @@ fn pixel() -> Preview {
 }
 
 #[test]
+fn quick_view_restarts_the_spinner_delay_after_gallery_eviction() {
+    let (mut previews, jobs) = gated_previews();
+    let file = image("focused.png");
+    previews.update_quick(Some(&file), &[], true, &[]);
+    let first = jobs.recv_timeout(TIMEOUT).unwrap();
+    let expired = Instant::now() - Duration::from_secs(3);
+    previews.focus_loading_since = Some(expired);
+    first.finish.send(pixel()).unwrap();
+    wait_for(|| {
+        previews.update_quick(Some(&file), &[], true, &[]);
+        previews.get(&file, QUICK_PIXELS).is_some()
+    });
+    assert_eq!(previews.focus_started(), None);
+    assert_eq!(previews.take_focus_completed_load(), Some(expired));
+
+    for index in 0..PREVIEW_CACHE_CAPACITY {
+        let thumb = image(&format!("thumb-{index}.png"));
+        previews.cache(Key::new(&thumb, GALLERY_PIXELS), pixel());
+    }
+    assert!(previews.get(&file, QUICK_PIXELS).is_none());
+
+    let reload_started = Instant::now();
+    previews.update_quick(Some(&file), &[], true, &[]);
+    let reload_timer = previews.focus_started().unwrap();
+    assert!(reload_timer >= reload_started);
+    let reload = jobs.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(reload.path, file.path);
+    previews.update_quick(Some(&file), &[], true, &[]);
+    assert_eq!(previews.focus_started(), Some(reload_timer));
+    reload.finish.send(pixel()).unwrap();
+    wait_for(|| {
+        previews.update_quick(Some(&file), &[], true, &[]);
+        previews.get(&file, QUICK_PIXELS).is_some()
+    });
+    assert_eq!(previews.focus_started(), None);
+}
+
+#[test]
 fn promotes_running_prediction_and_bypasses_obsolete_decode() {
     let (mut previews, jobs) = gated_previews();
     let (a, b, c, d) = (image("a"), image("b"), image("c"), image("d"));

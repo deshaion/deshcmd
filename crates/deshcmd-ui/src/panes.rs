@@ -1,5 +1,6 @@
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Instant;
 
 use deshcmd_engine::{
     self as engine, Column, Command, Entry, Location, Pane, Select, Side, Tab, TabLock, View,
@@ -11,12 +12,22 @@ use egui::{
 
 use crate::dialogs::{self, Tool};
 use crate::folder_sizes::FolderSizes;
+use crate::loading::{pending_since, spinner_ready};
 use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews, QUICK_PIXELS};
 use crate::text_preview::LargeTextView;
-use crate::{Action, child, theme::*};
+use crate::{Action, child, path_label, theme::*};
 
 // Tabs, navigation, and room for the details header and one row.
 pub(crate) const MIN_HEIGHT: f32 = 142.;
+const FILTER_HEIGHT: f32 = 37.;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum FilterPanelState {
+    #[default]
+    Hidden,
+    Temporary,
+    Persistent,
+}
 
 #[derive(Default)]
 pub(crate) struct PanelUi {
@@ -25,7 +36,7 @@ pub(crate) struct PanelUi {
     path_draft: String,
     filter: String,
     last_filter: String,
-    filter_visibility: Option<bool>,
+    pub(crate) filter_panel: FilterPanelState,
     request_filter: bool,
     editing_path: bool,
     request_path: bool,
@@ -33,6 +44,8 @@ pub(crate) struct PanelUi {
     large_text: Option<LargeTextView>,
     preview_page: Option<(u64, u64, Range<usize>)>,
     folder_sizes: FolderSizes,
+    listing_pending: Option<((u64, u64), Instant)>,
+    navigation_pending: Option<((u64, u64), Instant)>,
 }
 pub(crate) struct PaneScreen<'a> {
     pub pane: &'a Pane,
@@ -42,7 +55,6 @@ pub(crate) struct PaneScreen<'a> {
     pub space: Option<(u64, u64)>,
     pub columns: &'a [Column],
     pub show_modified_time: bool,
-    pub show_inline_filter: bool,
     pub double_click_new_tab: bool,
     pub show_file_tooltips: bool,
     pub reveal_cursor: bool,
@@ -69,24 +81,29 @@ impl PanelUi {
     pub fn focus_filter(&mut self) {
         self.editing_path = false;
         self.request_path = false;
-        self.filter_visibility = Some(true);
+        if self.filter_panel == FilterPanelState::Hidden {
+            self.filter_panel = FilterPanelState::Temporary;
+        }
         self.request_filter = true;
     }
 
-    pub fn reset_filter_visibility(&mut self) {
-        self.filter_visibility = None;
-        self.request_filter = false;
+    pub fn min_height(&self) -> f32 {
+        if self.filter_panel == FilterPanelState::Hidden {
+            MIN_HEIGHT
+        } else {
+            MIN_HEIGHT + FILTER_HEIGHT
+        }
     }
 
     pub fn close_filter(&mut self) {
         self.filter.clear();
-        self.filter_visibility = Some(false);
+        self.filter_panel = FilterPanelState::Hidden;
         self.request_filter = false;
     }
 
     pub fn start_path(&mut self) {
         if !self.editing_path {
-            self.path_draft = self.base.display().to_string();
+            self.path_draft = path_label(&self.base);
         }
         self.editing_path = true;
         self.request_path = true;
@@ -115,7 +132,6 @@ impl PanelUi {
             space,
             columns,
             show_modified_time,
-            show_inline_filter,
             double_click_new_tab,
             show_file_tooltips,
             reveal_cursor,
@@ -124,6 +140,15 @@ impl PanelUi {
             pending_jobs,
         } = screen;
         let tab = pane.tab();
+        let listing_started = pending_since(
+            &mut self.listing_pending,
+            (tab.listing_pending() || tab.incomplete_listing() || tab.refreshing())
+                .then(|| (tab.id, tab.listing_generation())),
+        );
+        let navigation_started = pending_since(
+            &mut self.navigation_pending,
+            tab.pending_navigation().map(|_| tab.navigation_stamp()),
+        );
         root.painter().rect(
             rect,
             10.,
@@ -171,7 +196,7 @@ impl PanelUi {
         let display_path = tab.location().display_path();
         if self.tab_id != tab.id || self.base != display_path {
             self.tab_id = tab.id;
-            self.path_draft = display_path.display().to_string();
+            self.path_draft = path_label(&display_path);
             self.base = display_path;
             self.filter.clone_from(&tab.filter().text);
         }
@@ -179,7 +204,6 @@ impl PanelUi {
             self.last_filter.clone_from(&tab.filter().text);
             self.filter.clone_from(&self.last_filter);
         }
-        let short = rect.height() < 225.;
         let tabs = Rect::from_min_max(
             rect.min + vec2(9., 5.),
             pos2(rect.right() - 8., rect.top() + 38.),
@@ -199,19 +223,16 @@ impl PanelUi {
         );
         self.navigation(root, nav, tab, side, home, actions);
         let mut body_top = nav.bottom() + 4.;
-        if self
-            .filter_visibility
-            .unwrap_or(show_inline_filter && !short)
-        {
+        if self.filter_panel != FilterPanelState::Hidden {
             let tools = Rect::from_min_max(
                 pos2(rect.left() + 12., body_top),
-                pos2(rect.right() - 11., body_top + 33.),
+                pos2(rect.right() - 11., body_top + FILTER_HEIGHT - 4.),
             );
             self.tools(root, tools, tab, side, actions);
             body_top = tools.bottom() + 4.;
         }
         let footer_height = 31.;
-        let show_status = rect.height() >= MIN_HEIGHT + footer_height;
+        let show_status = rect.height() >= self.min_height() + footer_height;
         let body_bottom = if show_status {
             rect.bottom() - footer_height
         } else {
@@ -254,7 +275,7 @@ impl PanelUi {
         {
             contents.add(
                 egui::Label::new(label(
-                    format!("Cached rows · Opening {}", preview.path.display()),
+                    format!("Cached rows · Opening {}", path_label(&preview.path)),
                     12.,
                     SUB,
                 ))
@@ -289,6 +310,11 @@ impl PanelUi {
                 actions,
             ),
         };
+        let listing_spinner =
+            listing_started.is_some_and(|started| spinner_ready(root.ctx(), started));
+        if tab.visible_count() == 0 {
+            empty(&mut contents, tab, side, listing_spinner, actions);
+        }
         let page = (tab.id, tab.listing_generation(), page);
         if self.preview_page.as_ref() != Some(&page) {
             self.preview_page = Some(page);
@@ -320,7 +346,17 @@ impl PanelUi {
                 pos2(rect.left() + 1., body_bottom),
                 rect.right_bottom() - vec2(1., 1.),
             );
-            panel_status(root, footer, side, tab, space, self.folder_sizes.footer());
+            let navigation_spinner =
+                navigation_started.is_some_and(|started| spinner_ready(root.ctx(), started));
+            panel_status(
+                root,
+                footer,
+                side,
+                tab,
+                space,
+                self.folder_sizes.footer(),
+                (navigation_spinner, listing_spinner),
+            );
         }
     }
 
@@ -490,7 +526,7 @@ impl PanelUi {
                                 if pinned {
                                     ui.label("Pinned tab");
                                 }
-                                ui.label(tab.location().display_path().display().to_string());
+                                ui.label(path_label(&tab.location().display_path()));
                             })
                             .context_menu(|ui| {
                                 let pin_label = if pinned { "Unpin tab" } else { "Pin tab" };
@@ -602,10 +638,7 @@ impl PanelUi {
                 .max_height(250.)
                 .show(ui, |ui| {
                     for (index, location) in tab.history().enumerate().rev() {
-                        if ui
-                            .button(location.display_path().display().to_string())
-                            .clicked()
-                        {
+                        if ui.button(path_label(&location.display_path())).clicked() {
                             actions.push(Action::Command(Command::History(side, index)));
                             ui.close();
                         }
@@ -673,8 +706,14 @@ impl PanelUi {
             } else if (edit.has_focus() || edit.lost_focus())
                 && root.input(|input| input.key_pressed(egui::Key::Enter))
             {
-                if !self.path_draft.trim().is_empty() {
-                    actions.push(Action::Path(side, PathBuf::from(self.path_draft.trim())));
+                let input = dialogs::path_input_text(&self.path_draft);
+                if !input.is_empty() {
+                    let path = if self.path_draft == path_label(&self.base) {
+                        self.base.clone()
+                    } else {
+                        PathBuf::from(input)
+                    };
+                    actions.push(Action::Path(side, path));
                 }
                 edit.surrender_focus();
                 self.editing_path = false;
@@ -732,7 +771,7 @@ impl PanelUi {
             if path_response.clicked() {
                 self.start_path();
             }
-            path_response.on_hover_text(display_path.display().to_string());
+            path_response.on_hover_text(path_label(&display_path));
         }
     }
 
@@ -814,14 +853,13 @@ impl PanelUi {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 1.;
-            if icon_button(ui, Icon::Close, "Close inline filter (Esc)", true).clicked() {
-                self.close_filter();
-                ui.memory_mut(|memory| memory.surrender_focus(filter_id(side)));
-                ui.ctx().request_repaint();
-                actions.push(Action::Command(Command::Filter(
-                    side,
-                    engine::MatchOptions::filename(""),
-                )));
+            let close_label = if self.filter_panel == FilterPanelState::Temporary {
+                "Close filter (Esc)"
+            } else {
+                "Close filter"
+            };
+            if icon_button(ui, Icon::Close, close_label, true).clicked() {
+                actions.push(Action::CloseFilter(side));
             }
             for (icon, title, view) in [
                 (Icon::Grid, "Gallery", View::Gallery),
@@ -851,16 +889,18 @@ fn crumbs(path: &Path, home: &Path) -> Vec<(String, PathBuf)> {
     }
     let mut current = PathBuf::new();
     let mut result = Vec::new();
-    for component in path.components() {
-        if matches!(component, std::path::Component::Prefix(_)) {
-            current.push(component);
-            continue;
-        }
+    let mut components = path.components().peekable();
+    while let Some(component) = components.next() {
         current.push(component);
-        let text = if matches!(component, std::path::Component::RootDir) {
-            current.display().to_string()
-        } else {
-            component.as_os_str().to_string_lossy().into_owned()
+        let text = match component {
+            Component::Prefix(_) => {
+                if !path.has_root() || matches!(components.peek(), Some(Component::RootDir)) {
+                    continue;
+                }
+                path_label(&current)
+            }
+            Component::RootDir => path_label(&current),
+            _ => component.as_os_str().to_string_lossy().into_owned(),
         };
         result.push((text, current.clone()));
     }
@@ -1035,7 +1075,6 @@ fn rows(
         }
     }
     if tab.visible_count() == 0 {
-        empty(ui, tab, side, actions);
         return 0..0;
     }
     let h = if details { 36. } else { 29. };
@@ -1209,7 +1248,7 @@ fn row_interaction(
     }
     if show_tooltips {
         response.clone().on_hover_text({
-            let mut hint = format!("{}\n{}", entry.path.display(), entry.kind.label());
+            let mut hint = format!("{}\n{}", path_label(&entry.path), entry.kind.label());
             if !entry.is_dir() {
                 hint.push_str(&format!(" · {}", metric(entry.size)));
             }
@@ -1269,7 +1308,6 @@ fn gallery(
     actions: &mut Vec<Action>,
 ) -> Range<usize> {
     if tab.visible_count() == 0 {
-        empty(ui, tab, side, actions);
         return 0..0;
     }
     let outer_width = ui.available_width();
@@ -1360,7 +1398,7 @@ fn gallery(
     output.inner.start * columns..(output.inner.end * columns).min(tab.visible_count())
 }
 
-fn empty(ui: &mut Ui, tab: &Tab, side: Side, actions: &mut Vec<Action>) {
+fn empty(ui: &mut Ui, tab: &Tab, side: Side, listing_spinner: bool, actions: &mut Vec<Action>) {
     let in_archive = matches!(tab.location(), Location::Archive { .. });
     let error_title = if tab.archive_locked {
         "Archive locked"
@@ -1442,7 +1480,9 @@ fn empty(ui: &mut Ui, tab: &Tab, side: Side, actions: &mut Vec<Action>) {
                 buttons(ui);
             }
         } else if tab.incomplete_listing() || tab.listing_pending() && tab.entry_count() == 0 {
-            ui.spinner();
+            if listing_spinner {
+                ui.spinner();
+            }
             ui.label(label("Loading files…", 13., SUB));
         } else {
             let (rect, _) = ui.allocate_exact_size(vec2(40., 38.), Sense::hover());
@@ -1535,7 +1575,7 @@ pub(crate) fn value(entry: &Entry, column: Column, show_modified_time: bool) -> 
             .unwrap_or_else(|| "—".into()),
         Column::Kind => entry.kind.label().into(),
         Column::Extension => entry.extension.clone(),
-        Column::Path => entry.path.display().to_string(),
+        Column::Path => path_label(&entry.path),
         Column::Attributes => entry.attributes.clone(),
         Column::Comment => entry.comment.clone(),
     }
@@ -1613,6 +1653,7 @@ fn panel_status(
     tab: &Tab,
     space: Option<(u64, u64)>,
     size: Option<&str>,
+    (navigation_spinner, listing_spinner): (bool, bool),
 ) {
     root.painter()
         .hline(rect.x_range(), rect.top(), Stroke::new(1., LINE));
@@ -1623,19 +1664,22 @@ fn panel_status(
         Layout::left_to_right(Align::Center),
     );
     if let Some(path) = tab.pending_navigation() {
-        ui.spinner();
+        if navigation_spinner {
+            ui.spinner();
+        }
         ui.add(egui::Label::new(label("Opening…", 11., ACCENT)).truncate())
-            .on_hover_text(path.display().to_string());
+            .on_hover_text(path_label(path));
     }
     let shown = tab.visible_count();
-    if tab.provisional() {
+    if listing_spinner
+        && (tab.provisional() || tab.refreshing() || tab.listing_pending() && shown != 0)
+    {
         ui.spinner();
+    }
+    if tab.provisional() {
         ui.label(mono(format!("{shown} shown · loading…"), 11., ACCENT));
     } else if tab.refreshing() {
-        ui.spinner();
         ui.add(egui::Label::new(label("Refreshing…", 11., ACCENT)).truncate());
-    } else if tab.listing_pending() && shown != 0 {
-        ui.spinner();
     }
     let mut title = if tab.marked_count() > 0 {
         format!("{} selected", tab.marked_count())
@@ -1731,6 +1775,7 @@ fn show_preview(
             actions.push(Action::Tool(source, Tool::Statistics));
         }
     } else {
+        let preview_started = previews.focus_started();
         match previews.get(entry, QUICK_PIXELS) {
             Some(CachedPreview::Image(texture, size)) => {
                 let bounds = ui.available_size() - vec2(4., 10.);
@@ -1742,8 +1787,13 @@ fn show_preview(
             Some(CachedPreview::Text(_))
                 if entry.archive.is_none() && entry.size > engine::TEXT_PREVIEW_BYTES =>
             {
-                let view =
-                    large_text.get_or_insert_with(|| LargeTextView::new(entry, ui.ctx().clone()));
+                let view = large_text.get_or_insert_with(|| {
+                    LargeTextView::new(
+                        entry,
+                        ui.ctx().clone(),
+                        previews.take_focus_completed_load(),
+                    )
+                });
                 view.show(&mut ui);
             }
             Some(CachedPreview::Text(text)) => {
@@ -1763,7 +1813,9 @@ fn show_preview(
                 }
             }
             None => {
-                ui.spinner();
+                if preview_started.is_some_and(|started| spinner_ready(ui.ctx(), started)) {
+                    ui.spinner();
+                }
             }
         }
     }
@@ -1816,6 +1868,25 @@ pub(crate) fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_breadcrumb_labels_keep_native_navigation_targets() {
+        let home = Path::new(r"D:\Home");
+        let drive = Path::new(r"\\?\C:\");
+        let folder = drive.join("Test");
+        assert_eq!(
+            crumbs(&folder, home),
+            vec![("C:\\".into(), drive.into()), ("Test".into(), folder)]
+        );
+        assert_eq!(crumbs(drive, home), vec![("C:\\".into(), drive.into())]);
+
+        let share = Path::new(r"\\?\UNC\server\share");
+        assert_eq!(
+            crumbs(share, home),
+            vec![(r"\\server\share".into(), share.into())]
+        );
+    }
 
     #[test]
     fn modified_column_keeps_the_date_when_the_time_will_not_fit() {
