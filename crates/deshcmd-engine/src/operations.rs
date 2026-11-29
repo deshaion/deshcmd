@@ -27,8 +27,25 @@ pub enum Collision {
 pub struct Conflict {
     pub source: PathBuf,
     pub target: PathBuf,
+    pub source_metadata: ConflictMetadata,
+    pub target_metadata: ConflictMetadata,
     pub directory: bool,
     pub can_append: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConflictMetadata {
+    pub size: Option<u64>,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+impl From<&fs::Metadata> for ConflictMetadata {
+    fn from(metadata: &fs::Metadata) -> Self {
+        Self {
+            size: (!metadata.is_dir()).then(|| metadata.len()),
+            modified: metadata.modified().ok(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1186,14 +1203,14 @@ impl Transfer<'_, '_> {
         &mut self,
         source: &Path,
         target: &Path,
-        directory: bool,
-        regular: bool,
+        source_meta: &fs::Metadata,
     ) -> io::Result<(PathBuf, Collision)> {
         if !exists(target) {
             return Ok((target.to_path_buf(), Collision::Skip));
         }
         let target_meta = target.symlink_metadata()?;
-        let can_append = regular && target_meta.is_file();
+        let directory = source_meta.is_dir();
+        let can_append = source_meta.is_file() && target_meta.is_file();
         let mut choice = if directory {
             self.options.directory_collision
         } else {
@@ -1203,6 +1220,8 @@ impl Transfer<'_, '_> {
             (self.worker.conflict)(Conflict {
                 source: source.to_path_buf(),
                 target: target.to_path_buf(),
+                source_metadata: source_meta.into(),
+                target_metadata: (&target_meta).into(),
                 directory,
                 can_append,
             });
@@ -1273,7 +1292,7 @@ impl Transfer<'_, '_> {
         {
             return Ok(false);
         }
-        let (target, choice) = self.resolve(source, target, meta.is_dir(), meta.is_file())?;
+        let (target, choice) = self.resolve(source, target, &meta)?;
         if choice == Collision::Skip && exists(&target) {
             self.details.push(format!(
                 "Skipped {} because {} already exists",

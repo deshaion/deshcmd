@@ -113,6 +113,8 @@ struct Interface {
     hide_file_tooltips: bool,
     closing: bool,
     show_help: bool,
+    conflict_more_options: bool,
+    conflict_width: Option<f32>,
     about: Option<about::About>,
 }
 
