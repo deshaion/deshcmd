@@ -861,7 +861,7 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     std::fs::create_dir_all(left.join("directory")).unwrap();
     std::fs::create_dir(&right).unwrap();
     std::fs::write(&source, "incoming").unwrap();
-    std::fs::write(right.join("shared.txt"), "existing").unwrap();
+    std::fs::write(right.join("shared.txt"), "existing!").unwrap();
     let ctx = egui::Context::default();
     let creation = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut app = App::new(
@@ -891,10 +891,12 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     app.engine.settings.stacked = true;
 
     let mut frame = eframe::Frame::_new_kittest();
+    let events = RefCell::new(Vec::new());
     let mut draw = |app: &mut App| {
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280., 800.))),
+                events: events.take(),
                 ..Default::default()
             },
             |ui| app.ui(ui, &mut frame),
@@ -980,30 +982,180 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
         moving: false,
         options: engine::TransferOptions::default(),
     };
-    app.apply(Action::Command(Command::Queue(operation, false)), &ctx);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while app.engine.jobs[0].state != engine::JobState::Conflict {
-        app.engine.poll();
-        assert!(
-            Instant::now() < deadline,
-            "transfer conflict was not reported"
+    let queue_conflict = |app: &mut App| {
+        app.apply(
+            Action::Command(Command::Queue(operation.clone(), false)),
+            &ctx,
         );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.engine.jobs.last().unwrap().state != engine::JobState::Conflict {
+            app.engine.poll();
+            assert!(
+                Instant::now() < deadline,
+                "transfer conflict was not reported"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let press = |key, modifiers| {
+        events.replace(
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                })
+                .collect(),
+        );
+    };
+    let text_center = |shapes: &[egui::epaint::ClippedShape], title| {
+        shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == title => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected conflict control {title}"))
+    };
+    let click = |shapes: &[egui::epaint::ClippedShape], title| {
+        let pos = text_center(shapes, title);
+        let mut pointer = vec![egui::Event::PointerMoved(pos)];
+        pointer.extend(
+            [true, false]
+                .into_iter()
+                .map(|pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }),
+        );
+        events.replace(pointer);
+    };
+    let has_chevron = |shapes: &[egui::epaint::ClippedShape], expanded| {
+        let label = text_center(shapes, "More options");
+        shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Path(path) if path.points.len() == 3 => {
+                let [start, tip, end] = [path.points[0], path.points[1], path.points[2]];
+                let beside_label = tip.x > label.x && (tip.y - label.y).abs() < 4.;
+                beside_label
+                    && if expanded {
+                        start.y == end.y && tip.y > start.y
+                    } else {
+                        start.x == end.x && tip.x > start.x
+                    }
+            }
+            _ => false,
+        })
+    };
+
+    queue_conflict(&mut app);
     draw(&mut app);
     let shapes = draw(&mut app);
-    assert!(frame_contains(&shapes, "shared.txt"));
-    assert!(frame_contains(&shapes, "Skip"));
+    for title in [
+        "shared.txt",
+        "~/left",
+        "~/right",
+        "8 bytes · Modified",
+        "9 bytes · Modified",
+        "Skip",
+        "Compare contents",
+    ] {
+        assert!(frame_contains(&shapes, title), "missing {title}");
+    }
+    assert!(!frame_contains(&shapes, "Replace if larger"));
+    assert!(!frame_contains(&shapes, "Resume partial file"));
+    assert!(has_chevron(&shapes, false));
     assert!(!app.interface.queue);
     let id = app.engine.jobs[0].id;
-    app.apply(
-        Action::Command(Command::Resolve(id, engine::Collision::Skip, false)),
-        &ctx,
+    let resize_id = Id::unique(("transfer-conflict", id)).with("resize");
+    draw(&mut app);
+    draw(&mut app);
+    let grip = ctx.read_response(resize_id).unwrap().rect.center();
+    let wider = grip + vec2(100., 0.);
+    let grip_button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    events.replace(vec![
+        egui::Event::PointerMoved(grip),
+        grip_button(grip, true),
+    ]);
+    draw(&mut app);
+    events.replace(vec![egui::Event::PointerMoved(wider)]);
+    draw(&mut app);
+    events.replace(vec![grip_button(wider, false)]);
+    draw(&mut app);
+    draw(&mut app);
+    let widened_grip = ctx.read_response(resize_id).unwrap().rect.center();
+    assert!(
+        (widened_grip.x - wider.x).abs() < 2.,
+        "{grip:?} {wider:?} {widened_grip:?} width {:?}",
+        app.interface.conflict_width
     );
+    assert_eq!(app.interface.conflict_width, Some(675.));
+    press(Key::ArrowLeft, egui::Modifiers::NONE);
+    draw(&mut app);
+    let shapes = draw(&mut app);
+    assert_eq!(app.interface.conflict_width, Some(643.));
+    click(&shapes, "Compare contents");
+    draw(&mut app);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        app.engine.poll();
+        let shapes = draw(&mut app);
+        if frame_contains(&shapes, "File contents differ") {
+            let compare = text_center(&shapes, "Compare contents");
+            let result = text_center(&shapes, "File contents differ");
+            let cancel = text_center(&shapes, "Cancel operation");
+            assert!(compare.x < result.x && result.x < cancel.x);
+            assert!((compare.y - result.y).abs() < 2.);
+            assert!((cancel.y - result.y).abs() < 2.);
+            break;
+        }
+        assert!(Instant::now() < deadline, "comparison result was not shown");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    press(Key::A, egui::Modifiers::ALT);
+    let shapes = draw(&mut app);
+    for title in ["Skip all", "Rename all…", "Replace all"] {
+        assert!(frame_contains(&shapes, title), "missing {title}");
+    }
+    press(Key::N, egui::Modifiers::ALT);
+    draw(&mut app);
+    let shapes = draw(&mut app);
+    assert!(frame_contains(&shapes, "Rename all incoming"));
+    assert!(frame_contains(&shapes, "Rename all existing"));
+    press(Key::N, egui::Modifiers::ALT);
+    draw(&mut app);
+    press(Key::M, egui::Modifiers::ALT);
+    draw(&mut app);
+    let shapes = draw(&mut app);
+    assert!(has_chevron(&shapes, true));
+    for title in [
+        "Replace all if newer",
+        "Replace all if larger",
+        "Replace all if smaller",
+        "Append all",
+        "Resume all partial files",
+    ] {
+        assert!(frame_contains(&shapes, title), "missing {title}");
+    }
+    assert_eq!(app.engine.jobs[0].state, engine::JobState::Conflict);
+    click(&shapes, "Replace all if larger");
+    draw(&mut app);
     settle(&mut app);
     assert_eq!(
         std::fs::read(right.join("shared.txt")).unwrap(),
-        b"existing"
+        b"existing!"
     );
     assert!(!app.interface.queue);
     assert!(!queue_highlighted(&draw(&mut app), "Queue"));
@@ -1027,6 +1179,64 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
         &shapes,
         &format!("Destination\n{}", right.display())
     ));
+
+    app.dialog = None;
+    for (key, modifiers, contents, state) in [
+        (
+            Key::Enter,
+            egui::Modifiers::NONE,
+            "existing!",
+            engine::JobState::Done,
+        ),
+        (
+            Key::S,
+            egui::Modifiers::ALT,
+            "existing!",
+            engine::JobState::Done,
+        ),
+        (
+            Key::Escape,
+            egui::Modifiers::NONE,
+            "existing!",
+            engine::JobState::Cancelled,
+        ),
+        (
+            Key::R,
+            egui::Modifiers::ALT,
+            "incoming",
+            engine::JobState::Done,
+        ),
+    ] {
+        queue_conflict(&mut app);
+        draw(&mut app);
+        let shapes = draw(&mut app);
+        assert!(frame_contains(&shapes, "Resume partial file"));
+        assert!(!frame_contains(&shapes, "Skip all"));
+        press(key, modifiers);
+        draw(&mut app);
+        settle(&mut app);
+        assert_eq!(app.engine.jobs.last().unwrap().state, state);
+        assert_eq!(
+            std::fs::read_to_string(right.join("shared.txt")).unwrap(),
+            contents
+        );
+    }
+
+    std::fs::write(right.join("shared.txt"), "existing!").unwrap();
+    queue_conflict(&mut app);
+    draw(&mut app);
+    press(Key::N, egui::Modifiers::ALT);
+    draw(&mut app);
+    draw(&mut app);
+    press(Key::ArrowDown, egui::Modifiers::NONE);
+    draw(&mut app);
+    press(Key::Enter, egui::Modifiers::NONE);
+    draw(&mut app);
+    settle(&mut app);
+    assert_eq!(
+        std::fs::read_to_string(right.join("shared.txt")).unwrap(),
+        "incoming"
+    );
 }
 
 // A one-pixel RGBA PNG, independent of the system image libraries.

@@ -10,6 +10,8 @@ use egui::{Align, Id, Layout, TextEdit, Ui};
 
 use crate::{Action, App, COPY_PATH_SHORTCUT, FileClipboard, theme::*};
 
+const CONFLICT_RESIZE_GUTTER: f32 = 12.;
+
 #[derive(Clone, Copy)]
 pub(crate) enum Tool {
     OpenTerminal,
@@ -1502,74 +1504,240 @@ impl App {
         let comparison = job.message.clone();
         let mut compare = false;
         let checkbox = Id::unique(("conflict-apply-all", id));
-        let mut all = ctx.data(|data| data.get_temp(checkbox).unwrap_or(false));
+        let checked = ctx.data(|data| data.get_temp::<bool>(checkbox));
+        let mut all = checked.unwrap_or(false);
+        let apply_shortcut = conflict_alt(ctx, egui::Key::A);
+        let more_shortcut = conflict_alt(ctx, egui::Key::M);
+        let rename_shortcut = conflict_alt(ctx, egui::Key::N);
+        let skip_shortcut = conflict_alt(ctx, egui::Key::S);
+        let replace_shortcut = conflict_alt(ctx, egui::Key::R);
+        let cancel_shortcut =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        all ^= apply_shortcut;
+
+        let target_directory = conflict.target_metadata.size.is_none();
+        let can_replace = conflict.directory == target_directory;
+        let replacement = if conflict.directory {
+            Collision::Merge
+        } else {
+            Collision::Replace
+        };
+        let advanced = can_replace && !conflict.directory;
         let mut choice = None;
-        let response = egui::Modal::new(Id::unique(("transfer-conflict", id))).show(ctx, |ui| {
-            ui.set_width(475.);
-            ui.label(label("A name is already in use", 21., TEXT).strong());
-            ui.add_space(8.);
-            ui.label(label("Incoming", 11., MUTED).strong());
-            ui.label(mono(conflict.source.display().to_string(), 12., TEXT));
-            ui.label(label("Destination", 11., MUTED).strong());
-            ui.label(mono(conflict.target.display().to_string(), 12., TEXT));
-            ui.add_space(6.);
-            let mut choices = vec![
-                ("Skip", Collision::Skip),
-                ("Rename incoming", Collision::RenameIncoming),
-                ("Rename existing", Collision::RenameExisting),
-            ];
-            if conflict.directory {
-                choices.push(("Merge folders", Collision::Merge));
-            } else {
-                choices.extend([
-                    ("Replace", Collision::Replace),
-                    ("Replace if newer", Collision::Newer),
-                    ("Replace if larger", Collision::Larger),
-                    ("Replace if smaller", Collision::Smaller),
-                ]);
-                if conflict.can_append {
-                    choices.extend([
-                        ("Append", Collision::Append),
-                        ("Resume partial file", Collision::Resume),
-                    ]);
+        let modal_id = Id::unique(("transfer-conflict", id));
+        let rename_popup = modal_id.with("rename");
+        let default_width: f32 = 475.;
+        let frame = egui::Frame::popup(&ctx.global_style());
+        let chrome = frame.total_margin().sum().x + CONFLICT_RESIZE_GUTTER;
+        let viewport_width = ctx.content_rect().width();
+        let max_width = (viewport_width - chrome - 20.).max(1.);
+        let min_width = default_width.min(max_width);
+        let previous_width = self.interface.conflict_width;
+        let width = self
+            .interface
+            .conflict_width
+            .unwrap_or(default_width)
+            .clamp(min_width, max_width);
+        let area = egui::Modal::default_area(modal_id).anchor(
+            egui::Align2::LEFT_CENTER,
+            egui::vec2((viewport_width - width - chrome) / 2., 0.),
+        );
+        let response = egui::Modal::new(modal_id)
+            .area(area)
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.label(
+                    label(
+                        if target_directory {
+                            "Folder already exists"
+                        } else {
+                            "File already exists"
+                        },
+                        21.,
+                        TEXT,
+                    )
+                    .strong(),
+                );
+                egui::Frame::group(ui.style())
+                    .inner_margin(12.)
+                    .show(ui, |ui| {
+                        conflict_item(
+                            ui,
+                            "Incoming",
+                            &conflict.source,
+                            &conflict.source_metadata,
+                            &self.engine.home,
+                        );
+                        ui.separator();
+                        conflict_item(
+                            ui,
+                            "Existing",
+                            &conflict.target,
+                            &conflict.target_metadata,
+                            &self.engine.home,
+                        );
+                    });
+                let apply = ui
+                    .checkbox(
+                        &mut all,
+                        if conflict.directory {
+                            "Apply to all remaining folder conflicts"
+                        } else {
+                            "Apply to all remaining file conflicts"
+                        },
+                    )
+                    .on_hover_text("Alt+A");
+                if apply_shortcut {
+                    apply.request_focus();
                 }
-            }
-            ui.checkbox(
-                &mut all,
-                "Use this choice for the remaining conflicts of this type",
-            );
-            ui.horizontal_wrapped(|ui| {
-                for (caption, value) in choices {
-                    if ui.button(caption).clicked() {
+
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
+                    let size = egui::vec2(width, 32.);
+                    let skip = ui
+                        .add_sized(
+                            size,
+                            egui::Button::new(conflict_action(Collision::Skip, all)),
+                        )
+                        .on_hover_text("Alt+S · Leave both items unchanged and continue.");
+                    if checked.is_none() && !apply_shortcut {
+                        skip.request_focus();
+                    }
+                    if skip.clicked() || skip_shortcut {
+                        choice = Some(Collision::Skip);
+                    }
+
+                    let caption = if all { "Rename all…" } else { "Rename…" };
+                    let rename = ui
+                        .add_sized(size, egui::Button::new(caption))
+                        .on_hover_text("Alt+N");
+                    if let Some(value) =
+                        conflict_rename(&rename, rename_popup, rename_shortcut, all)
+                    {
                         choice = Some(value);
                     }
-                }
-            });
-            if conflict.can_append {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(comparison.is_empty(), egui::Button::new("Compare contents"))
-                        .clicked()
-                    {
-                        compare = true;
-                    }
-                    if !comparison.is_empty() {
-                        ui.label(label(&comparison, 12., SUB));
+
+                    let replace = ui
+                        .add_enabled_ui(can_replace, |ui| {
+                            ui.add_sized(size, egui::Button::new(conflict_action(replacement, all)))
+                        })
+                        .inner
+                        .on_hover_text("Alt+R");
+                    if can_replace && (replace.clicked() || replace_shortcut) {
+                        choice = Some(replacement);
                     }
                 });
-            }
-            ui.separator();
-            if ui.button("Cancel operation").clicked() {
-                choice = Some(Collision::Cancel);
-            }
-        });
+
+                if advanced {
+                    let expanded = &mut self.interface.conflict_more_options;
+                    *expanded ^= more_shortcut;
+                    let more = ui
+                        .add(
+                            egui::Button::new("More options")
+                                .right_text(conflict_chevron(*expanded))
+                                .selected(*expanded)
+                                .frame(false),
+                        )
+                        .on_hover_text("Alt+M");
+                    if more.clicked() {
+                        *expanded = !*expanded;
+                    }
+                    if more_shortcut {
+                        more.request_focus();
+                    }
+                    if *expanded {
+                        if let Some(value) = conflict_advanced(ui, all, conflict.can_append) {
+                            choice = Some(value);
+                        }
+                    }
+                }
+
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if conflict.can_append {
+                        compare = ui
+                            .add_enabled(
+                                comparison.is_empty(),
+                                egui::Button::new("Compare contents"),
+                            )
+                            .clicked();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Cancel operation").on_hover_text("Esc").clicked() {
+                            choice = Some(Collision::Cancel);
+                        }
+                        if !comparison.is_empty() {
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(label(
+                                        comparison.replace(['\r', '\n'], " "),
+                                        12.,
+                                        SUB,
+                                    ))
+                                    .truncate(),
+                                )
+                                .on_hover_text(&comparison);
+                            });
+                        }
+                    });
+                });
+                let grip = conflict_width_grip(ui, modal_id.with("resize"));
+                grip.widget_info(|| {
+                    egui::WidgetInfo::slider(true, width.into(), "Conflict dialog width")
+                });
+                if grip.has_focus() {
+                    ctx.memory_mut(|memory| {
+                        memory.set_focus_lock_filter(
+                            grip.id,
+                            egui::EventFilter {
+                                horizontal_arrows: true,
+                                ..Default::default()
+                            },
+                        );
+                    });
+                    let step = ctx.input_mut(|input| {
+                        let grow = input
+                            .count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight);
+                        let shrink = input
+                            .count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft);
+                        grow as f32 - shrink as f32
+                    });
+                    if step != 0. {
+                        self.interface.conflict_width =
+                            Some((width + 32. * step).clamp(min_width, max_width));
+                    }
+                }
+                let start_width_id = grip.id.with("start-width");
+                if grip.drag_started() {
+                    grip.request_focus();
+                    ctx.data_mut(|data| data.insert_temp(start_width_id, width));
+                }
+                if let Some(delta) = grip.total_drag_delta()
+                    && let Some(start_width) = ctx.data(|data| data.get_temp::<f32>(start_width_id))
+                {
+                    // The modal grows symmetrically about the center of the window.
+                    self.interface.conflict_width =
+                        Some((start_width + 2. * delta.x).clamp(min_width, max_width));
+                }
+                if grip.drag_stopped() {
+                    ctx.data_mut(|data| data.remove::<f32>(start_width_id));
+                }
+                if grip.double_clicked() {
+                    self.interface.conflict_width = None;
+                }
+            });
+        if self.interface.conflict_width != previous_width {
+            ctx.request_repaint();
+        }
         if compare {
             self.engine.dispatch(Command::CompareConflict(id));
         }
-        if response.should_close() {
+        if cancel_shortcut || response.should_close() {
             choice = Some(Collision::Cancel);
         }
         if let Some(choice) = choice {
+            egui::Popup::close_id(ctx, rename_popup);
             ctx.data_mut(|data| data.remove::<bool>(checkbox));
             self.engine.dispatch(Command::Resolve(id, choice, all));
         } else {
@@ -2368,6 +2536,196 @@ fn draw_favorites(
         });
 }
 
+fn conflict_width_grip(ui: &mut Ui, id: Id) -> egui::Response {
+    let content = ui.min_rect();
+    let rect = egui::Rect::from_min_size(
+        content.right_top() + egui::vec2(2., 0.),
+        egui::vec2(CONFLICT_RESIZE_GUTTER - 2., content.height()),
+    );
+    ui.expand_to_include_rect(rect);
+    let grip = ui
+        .interact(rect, id, egui::Sense::click_and_drag())
+        .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal)
+        .on_hover_text("Drag or use Left and Right to resize. Double-click to reset.");
+    let color = if grip.hovered() || grip.dragged() || grip.has_focus() {
+        TEXT
+    } else {
+        MUTED
+    };
+    let center = rect.center();
+    for offset in [-2., 2.] {
+        let middle = center + egui::vec2(offset, 0.);
+        let ends = [middle - egui::vec2(0., 8.), middle + egui::vec2(0., 8.)];
+        ui.painter()
+            .line_segment(ends, egui::Stroke::new(1., color));
+    }
+    grip
+}
+
+fn conflict_chevron(expanded: bool) -> egui::Atom<'static> {
+    egui::Atom::paint(egui::vec2(10., 10.), move |ui, args| {
+        let center = args.rect.center();
+        let points = if expanded {
+            [(-3., -1.5), (0., 1.5), (3., -1.5)]
+        } else {
+            [(-1.5, -3.), (1.5, 0.), (-1.5, 3.)]
+        };
+        ui.painter().add(egui::Shape::line(
+            points
+                .into_iter()
+                .map(|(x, y)| center + egui::vec2(x, y))
+                .collect(),
+            egui::Stroke::new(1.25, args.fallback_text_color),
+        ));
+    })
+}
+
+fn conflict_alt(ctx: &egui::Context, key: egui::Key) -> bool {
+    let mut pressed = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            if let egui::Event::Key {
+                key: event_key,
+                modifiers,
+                pressed: true,
+                repeat,
+                ..
+            } = event
+                && *event_key == key
+                && modifiers.matches_exact(egui::Modifiers::ALT)
+            {
+                pressed |= !repeat;
+                return false;
+            }
+            true
+        });
+    });
+    pressed
+}
+
+fn conflict_rename(
+    button: &egui::Response,
+    id: Id,
+    shortcut: bool,
+    all: bool,
+) -> Option<Collision> {
+    let activate = button.clicked() || shortcut;
+    let was_open = egui::Popup::is_id_open(&button.ctx, id);
+    if activate && was_open {
+        button.request_focus();
+    }
+    egui::Popup::menu(button)
+        .id(id)
+        .open_memory(activate.then_some(egui::SetOpenCommand::Toggle))
+        .show(|ui| {
+            let mut choice = None;
+            for value in [Collision::RenameIncoming, Collision::RenameExisting] {
+                let option = ui.button(conflict_action(value, all));
+                if activate && !was_open && value == Collision::RenameIncoming {
+                    option.request_focus();
+                }
+                if option.clicked() {
+                    choice = Some(value);
+                }
+            }
+            choice
+        })
+        .and_then(|popup| popup.inner)
+}
+
+fn conflict_advanced(ui: &mut Ui, all: bool, can_append: bool) -> Option<Collision> {
+    let choices = [
+        (Collision::Newer, ""),
+        (Collision::Larger, ""),
+        (Collision::Smaller, ""),
+        (
+            Collision::Append,
+            "Add the entire incoming file to the end of the existing file.",
+        ),
+        (
+            Collision::Resume,
+            "Complete a shorter file whose bytes match the start of the incoming file.",
+        ),
+    ];
+    let choices = if can_append {
+        &choices[..]
+    } else {
+        &choices[..3]
+    };
+    let mut choice = None;
+    for row in choices.chunks(2) {
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+            for &(value, hint) in row {
+                let action = ui.add_sized(
+                    [width, ui.spacing().interact_size.y],
+                    egui::Button::new(conflict_action(value, all)),
+                );
+                let action = if hint.is_empty() {
+                    action
+                } else {
+                    action.on_hover_text(hint)
+                };
+                if action.clicked() {
+                    choice = Some(value);
+                }
+            }
+        });
+    }
+    choice
+}
+
+fn conflict_item(
+    ui: &mut Ui,
+    role: &str,
+    path: &Path,
+    metadata: &engine::ConflictMetadata,
+    home: &Path,
+) {
+    let kind = if metadata.size.is_some() {
+        "file"
+    } else {
+        "folder"
+    };
+    ui.label(label(format!("{role} {kind}"), 13., TEXT).strong());
+    let full_path = path.display().to_string();
+    ui.add(egui::Label::new(label(engine::display_name(path), 15., TEXT)).truncate())
+        .on_hover_text(&full_path);
+    if let Some(parent) = path.parent() {
+        let directory = match parent.strip_prefix(home) {
+            Ok(relative) => Path::new("~").join(relative),
+            Err(_) => parent.to_path_buf(),
+        };
+        ui.add(egui::Label::new(label(directory.display().to_string(), 12., MUTED)).truncate())
+            .on_hover_text(&full_path);
+    }
+    let modified = format!("Modified {}", metadata_date(metadata.modified));
+    let details = match metadata.size {
+        Some(size) => format!("{size} bytes · {modified}"),
+        None => modified,
+    };
+    ui.label(label(details, 12., SUB));
+}
+
+fn conflict_action(choice: Collision, all: bool) -> &'static str {
+    if !all {
+        return collision_name(choice);
+    }
+    match choice {
+        Collision::Skip => "Skip all",
+        Collision::Replace => "Replace all",
+        Collision::Newer => "Replace all if newer",
+        Collision::Larger => "Replace all if larger",
+        Collision::Smaller => "Replace all if smaller",
+        Collision::RenameIncoming => "Rename all incoming",
+        Collision::RenameExisting => "Rename all existing",
+        Collision::Merge => "Merge all folders",
+        Collision::Append => "Append all",
+        Collision::Resume => "Resume all partial files",
+        _ => collision_name(choice),
+    }
+}
+
 fn collision_name(choice: Collision) -> &'static str {
     match choice {
         Collision::Ask => "Ask",
@@ -2442,16 +2800,17 @@ fn combine_dialog(side: Side, other: &Path, parts: Vec<PathBuf>) -> Dialog {
     dialog
 }
 
+fn metadata_date(time: Option<std::time::SystemTime>) -> String {
+    time.map(|time| {
+        chrono::DateTime::<chrono::Local>::from(time)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    })
+    .unwrap_or_else(|| "—".into())
+}
+
 fn describe(entry: &Entry) -> String {
     use std::fmt::Write;
-    let fmt = |time: Option<std::time::SystemTime>| {
-        time.map(|time| {
-            chrono::DateTime::<chrono::Local>::from(time)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_else(|| "—".into())
-    };
     let mut output = format!(
         "{}\n{}\n\nType  {}\nPermissions  {}\nSize  {} bytes",
         entry.name,
@@ -2463,9 +2822,9 @@ fn describe(entry: &Entry) -> String {
     let _ = write!(
         output,
         "\nModified  {}\nCreated  {}\nAccessed  {}",
-        fmt(entry.modified),
-        fmt(entry.created),
-        fmt(entry.accessed)
+        metadata_date(entry.modified),
+        metadata_date(entry.created),
+        metadata_date(entry.accessed)
     );
     if !entry.comment.is_empty() {
         let _ = write!(output, "\nComment  {}", entry.comment);

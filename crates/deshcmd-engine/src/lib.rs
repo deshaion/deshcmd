@@ -32,7 +32,8 @@ pub use listing::{
     preview_cancellable,
 };
 pub use operations::{
-    Algorithm, Collision, Conflict, JobPaths, ManifestMode, Operation, Progress, TransferOptions,
+    Algorithm, Collision, Conflict, ConflictMetadata, JobPaths, ManifestMode, Operation, Progress,
+    TransferOptions,
 };
 use operations::{Control, Worker};
 pub use preview_cache::PreviewDiskCache;
