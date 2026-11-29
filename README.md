@@ -19,18 +19,18 @@ An ordinary launch restores the saved workspace. Passing directories opens a fre
 
 The **Build desktop packages** workflow builds and attaches the packages before publishing a GitHub release. Download them from the release's **Assets** section. Filenames use the Cargo workspace version.
 
-| Platform | Package for version 0.1.0 |
+| Platform | Filename pattern |
 | --- | --- |
-| Linux x86-64 | `deshcmd-0.1.0-x86_64.AppImage` |
-| Windows x86-64 | `deshcmd-0.1.0-x86_64.exe` |
-| macOS Apple Silicon | `deshcmd-0.1.0-aarch64.dmg` |
-| macOS Intel | `deshcmd-0.1.0-x86_64.dmg` |
+| Linux x86-64 | `deshcmd-<version>-x86_64-no-updater.AppImage` |
+| Windows 64-bit | `deshcmd-windows-x64-<version>.exe` (built-in updater on stable releases with signed updates) |
+| macOS Apple Silicon | `deshcmd-<version>-aarch64-no-updater.dmg` |
+| macOS Intel | `deshcmd-<version>-x86_64-no-updater.dmg` |
 
-On Linux, mark the downloaded AppImage executable with `chmod +x deshcmd-0.1.0-x86_64.AppImage`, then run it. On Windows, launch the `.exe` directly. On macOS, open the disk image and drag `DeshCmd.app` into Applications. The macOS app is ad hoc signed. Gatekeeper may block downloaded copies until a build is signed with a Developer ID and notarized.
+On Linux, mark the downloaded AppImage executable with `chmod +x`, then run it. On Windows, launch the `.exe` directly from a folder you can write to. On macOS, open the disk image and drag `DeshCmd.app` into Applications. The macOS app is ad hoc signed. Gatekeeper may block downloaded copies until a build is signed with a Developer ID and notarized.
 
 ### Standalone updates
 
-Extract the executable from a standalone archive into a folder you can write to. The standalone archives are `deshcmd-linux-x86_64.tar.gz`, `deshcmd-linux-aarch64.tar.gz`, `deshcmd-windows-x86_64.zip`, `deshcmd-macos-aarch64.tar.gz`, and `deshcmd-macos-x86_64.tar.gz`.
+On Windows, use the direct EXE from a stable release with signed updates. The updater fetches `deshcmd-windows-x86_64.zip`, which contains the same executable. On Linux and macOS, extract the executable from a standalone archive into a folder you can write to. The archives are `deshcmd-linux-x86_64.tar.gz`, `deshcmd-linux-aarch64.tar.gz`, `deshcmd-macos-aarch64.tar.gz`, and `deshcmd-macos-x86_64.tar.gz`.
 
 Choose **Help → Check for Updates…** and then **Install and Restart** when a newer version is ready. You can dismiss an in-progress check and reopen it from Help while it runs.
 
@@ -38,7 +38,7 @@ From a terminal, run `deshcmd --schedule-update` (`--update` is an alias). Exit 
 
 DeshCmd verifies the Ed25519 signature on the release manifest and the SHA-256 digests of the archive and extracted executable. A temporary copy of DeshCmd waits for the original process to exit, stages a backup, installs the new executable, and restarts DeshCmd. It saves the rollback copy as `<executable>.previous` after a successful launch and restores the staged backup if the OS rejects the launch. To restore the rollback copy manually, close DeshCmd and rename it to the original executable filename.
 
-For APT, Flatpak, Homebrew, and other package managers, use the package manager's update command. AppImages, DMG-installed apps, and the separate versioned Windows executable use manual release downloads. Package maintainers should build with Cargo's default features.
+For APT, Flatpak, Homebrew, and other package managers, use the package manager's update command. AppImages, DMG-installed apps, and Windows EXEs from prereleases or releases without configured update signing use manual release downloads. Package maintainers should build with Cargo's default features.
 
 #### Set up release signing
 
@@ -65,7 +65,7 @@ In GitHub, open **Settings → Secrets and variables → Actions** and add these
 
 Push a tag matching the workspace version, such as `v0.1.1` for version `0.1.1`, and save a GitHub release for it as a draft. In **Actions → Build desktop packages**, run the workflow with that tag. The workflow embeds the public key, uploads the archives and signed manifest, then publishes the draft and marks it as latest. Prereleases and builds without a configured update key are published with latest promotion disabled.
 
-First-time users and users of pre-updater builds need to download the first standalone build manually. Keep the same key for subsequent releases so installed builds can verify them. A replacement key requires users to download a build that trusts it.
+First-time users and users of pre-updater builds need to download an updater-enabled build manually. Keep the same key for subsequent releases so installed builds can verify them. A replacement key requires users to download a build that trusts it.
 
 Update signing authenticates files to DeshCmd. macOS Gatekeeper and Windows SmartScreen use their own code-signing systems.
 
