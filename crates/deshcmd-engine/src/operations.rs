@@ -421,6 +421,25 @@ pub struct Progress {
     pub file_total: u64,
     pub items: usize,
     pub item_total: Option<usize>,
+    pub verification: Option<VerificationProgress>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VerificationProgress {
+    pub matched: usize,
+    /// Manifests processed and found during a recursive verification.
+    pub manifests: Option<(usize, usize)>,
+}
+
+struct ChecksumEntry {
+    filename: PathBuf,
+    expected: String,
+}
+
+struct ChecksumManifest {
+    folder: PathBuf,
+    algorithm: Algorithm,
+    entries: Vec<ChecksumEntry>,
 }
 
 impl Progress {
@@ -551,9 +570,13 @@ impl Worker<'_> {
 
     fn emit(&mut self) {
         if self.last_report.elapsed().as_millis() >= 60 {
-            (self.report)(self.progress.clone());
-            self.last_report = std::time::Instant::now();
+            self.report_progress();
         }
+    }
+
+    fn report_progress(&mut self) {
+        (self.report)(self.progress.clone());
+        self.last_report = std::time::Instant::now();
     }
 
     fn add_bytes(&mut self, count: usize) {
@@ -786,7 +809,6 @@ impl Worker<'_> {
                 format!("Saved {}", name(&output))
             }
         };
-        (self.report)(self.progress.clone());
         Ok(message)
     }
 }
@@ -2403,18 +2425,41 @@ impl Worker<'_> {
         expected: Option<&str>,
         algorithm: Algorithm,
     ) -> io::Result<String> {
+        self.progress.verification = Some(VerificationProgress::default());
         if let Some(expected) = expected {
-            self.progress.total = Some(source.metadata()?.len());
-            let digest = self.digest(source, algorithm)?;
-            if !digest.eq_ignore_ascii_case(expected.trim()) {
+            self.progress.item_total = Some(1);
+            self.update(source, 0);
+            self.report_progress();
+            let digest = match self.digest(source, algorithm) {
+                Ok(digest) => digest,
+                Err(error) => {
+                    if !self.control.cancelled() {
+                        self.finish_item();
+                    }
+                    return Err(error);
+                }
+            };
+            let matched = digest.eq_ignore_ascii_case(expected.trim());
+            self.progress.verification = Some(VerificationProgress {
+                matched: usize::from(matched),
+                manifests: None,
+            });
+            self.finish_item();
+            if !matched {
                 return Err(io::Error::other(format!(
                     "Checksum mismatch · actual {digest}"
                 )));
             }
             return Ok(format!("Verified {} · {digest}", name(source)));
         }
-        let (matched, checked) = self.verify_manifest(source, algorithm, None)?;
-        Ok(format!("Verified {matched} of {checked} files"))
+        self.update(source, 0);
+        self.report_progress();
+        let manifest = self.read_checksum_manifest(source, algorithm, None)?;
+        let total = manifest.entries.len();
+        self.progress.item_total = Some(total);
+        self.report_progress();
+        let matched = self.verify_entries(manifest, None)?;
+        Ok(format!("Verified {matched} of {total} files"))
     }
 
     fn verify_manifests(&mut self, root: &Path, pattern: &str) -> io::Result<String> {
@@ -2425,9 +2470,15 @@ impl Worker<'_> {
         if !root.is_dir() {
             return Err(io::Error::other("Choose a folder or volume to scan"));
         }
+        self.progress.verification = Some(VerificationProgress {
+            matched: 0,
+            manifests: Some((0, 0)),
+        });
         self.update(&root, 0);
+        self.report_progress();
+        let mut manifests = Vec::new();
         let mut found = 0;
-        let mut verified = 0;
+        let mut total = 0;
         for entry in walkdir::WalkDir::new(&root).same_file_system(cfg!(any(unix, windows))) {
             self.control.check()?;
             let entry = match entry {
@@ -2449,9 +2500,15 @@ impl Worker<'_> {
                 continue;
             };
             found += 1;
+            if let Some(progress) = &mut self.progress.verification {
+                progress.manifests = Some((0, found));
+            }
             self.update(path, 0);
-            match self.verify_manifest(path, algorithm, Some(&root)) {
-                Ok((matched, checked)) => verified += usize::from(matched == checked),
+            match self.read_checksum_manifest(path, algorithm, Some(&root)) {
+                Ok(manifest) => {
+                    total += manifest.entries.len();
+                    manifests.push(manifest);
+                }
                 Err(error) if self.control.cancelled() => return Err(error),
                 Err(error) => self
                     .warnings
@@ -2464,23 +2521,39 @@ impl Worker<'_> {
                 "No checksum manifests with supported extensions matched",
             ));
         }
+        let mut processed = found - manifests.len();
+        self.progress.item_total = Some(total);
+        if let Some(progress) = &mut self.progress.verification {
+            progress.manifests = Some((processed, found));
+        }
+        self.report_progress();
+        let mut verified = 0;
+        for manifest in manifests {
+            let count = manifest.entries.len();
+            let matched = self.verify_entries(manifest, Some(&root))?;
+            verified += usize::from(matched == count);
+            processed += 1;
+            if let Some(progress) = &mut self.progress.verification {
+                progress.manifests = Some((processed, found));
+            }
+            self.emit();
+        }
         Ok(format!("Verified {verified} of {found} checksum manifests"))
     }
 
-    fn verify_manifest(
-        &mut self,
+    fn read_checksum_manifest(
+        &self,
         source: &Path,
         algorithm: Algorithm,
         scan_root: Option<&Path>,
-    ) -> io::Result<(usize, usize)> {
-        let folder = parent(source)?;
+    ) -> io::Result<ChecksumManifest> {
+        let folder = parent(source)?.to_path_buf();
         let file = match scan_root {
             Some(root) => crate::listing::open_regular_file(&checksum_path_in_root(source, root)?)?,
             None => crate::listing::open_regular_file(source)?,
         };
         let reader = BufReader::new(file);
-        let mut matched = 0;
-        let mut checked = 0;
+        let mut entries = Vec::new();
         let sfv = algorithm == Algorithm::Sfv
             || source
                 .extension()
@@ -2491,15 +2564,42 @@ impl Worker<'_> {
             let Some((digest, filename)) = checksum_entry(&line, sfv)? else {
                 continue;
             };
-            checked += 1;
-            let path = folder.join(filename);
+            entries.push(ChecksumEntry {
+                filename: filename.into(),
+                expected: digest.to_owned(),
+            });
+        }
+        if entries.is_empty() {
+            return Err(io::Error::other("The checksum manifest is empty"));
+        }
+        Ok(ChecksumManifest {
+            folder,
+            algorithm,
+            entries,
+        })
+    }
+
+    fn verify_entries(
+        &mut self,
+        manifest: ChecksumManifest,
+        scan_root: Option<&Path>,
+    ) -> io::Result<usize> {
+        let mut matched = 0;
+        for ChecksumEntry { filename, expected } in manifest.entries {
+            self.control.check()?;
+            let path = manifest.folder.join(filename);
             let result = match scan_root {
                 Some(root) => checksum_path_in_root(&path, root)
-                    .and_then(|path| self.digest(&path, algorithm)),
-                None => self.digest(&path, algorithm),
+                    .and_then(|path| self.digest(&path, manifest.algorithm)),
+                None => self.digest(&path, manifest.algorithm),
             };
             match result {
-                Ok(actual) if actual.eq_ignore_ascii_case(digest) => matched += 1,
+                Ok(actual) if actual.eq_ignore_ascii_case(&expected) => {
+                    matched += 1;
+                    if let Some(progress) = &mut self.progress.verification {
+                        progress.matched += 1;
+                    }
+                }
                 Ok(_) => self
                     .warnings
                     .push(format!("{}: checksum mismatch", crate::path_label(&path))),
@@ -2510,10 +2610,7 @@ impl Worker<'_> {
             }
             self.finish_item();
         }
-        if checked == 0 {
-            return Err(io::Error::other("The checksum manifest is empty"));
-        }
-        Ok((matched, checked))
+        Ok(matched)
     }
 
     fn benchmark(&mut self) -> io::Result<String> {

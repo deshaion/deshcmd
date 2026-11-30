@@ -294,6 +294,11 @@ fn transfer_split_and_checksum_forms_queue_expected_work() {
     assert!(verify_manifest.flags[0]);
     assert_eq!(verify_manifest.algorithm, Algorithm::Md5);
     session.submit(&verify_manifest);
+    let job = session.app.engine.jobs.last().unwrap();
+    assert_eq!(
+        crate::verification_status(&job.progress, job.state).as_deref(),
+        Some("1/1 files checked · 1 verified")
+    );
 }
 
 #[test]
@@ -323,6 +328,23 @@ fn checksum_manifest_scan_uses_the_selected_folder_or_volume() {
         session.app.engine.jobs.last().unwrap().message,
         "Verified 1 of 1 checksum manifests"
     );
+    let job = session.app.engine.jobs.last().unwrap();
+    assert_eq!(
+        crate::verification_status(&job.progress, job.state).as_deref(),
+        Some("1/1 files checked · 1 verified · 1/1 manifests processed")
+    );
+
+    std::fs::write(manifest_folder.join("report.txt"), "changed").unwrap();
+    dialog.secondary.clear();
+    session.app.submit(&dialog, false, &session.ctx).unwrap();
+    session.settle();
+    let job = session.app.engine.jobs.last().unwrap();
+    assert_eq!(job.state, engine::JobState::Failed);
+    assert_eq!(
+        crate::verification_status(&job.progress, job.state).as_deref(),
+        Some("1/1 files checked · 0 verified · 1 failed · 2/2 manifests processed")
+    );
+    assert_eq!(job.warnings.len(), 2);
 
     session.app.apply(
         Action::VerifyManifests(Side::Left, session.right.clone()),

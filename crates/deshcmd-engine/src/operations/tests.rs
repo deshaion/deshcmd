@@ -304,6 +304,70 @@ fn all_checksum_algorithms_generate_verifiable_manifests() {
 }
 
 #[test]
+fn verification_reports_file_totals_before_hashing_single_and_multiple_manifests() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let first = root.join("first.md5");
+    let second = root.join("second.md5");
+    fs::write(root.join("good.txt"), b"abc").unwrap();
+    fs::write(root.join("changed.txt"), b"def").unwrap();
+    let digest = "900150983cd24fb0d6963f7d28e17f72";
+    fs::write(
+        &first,
+        format!("{digest}  good.txt\n{digest}  changed.txt\n"),
+    )
+    .unwrap();
+    fs::write(&second, format!("{digest}  good.txt\n")).unwrap();
+
+    for (operation, total, matched, manifests) in [
+        (
+            Operation::Verify {
+                source: first,
+                expected: None,
+                algorithm: Algorithm::Md5,
+            },
+            2,
+            1,
+            None,
+        ),
+        (
+            Operation::VerifyManifests {
+                root: root.to_path_buf(),
+                pattern: String::new(),
+            },
+            3,
+            2,
+            Some((2, 2)),
+        ),
+    ] {
+        let reports = std::cell::RefCell::new(Vec::new());
+        let mut worker = Worker {
+            control: Arc::default(),
+            progress: Progress::default(),
+            report: &|progress| reports.borrow_mut().push(progress),
+            conflict: &|_| panic!("Unexpected conflict"),
+            last_report: Instant::now(),
+            warnings: Vec::new(),
+        };
+        worker.run(operation).unwrap();
+        let reports = reports.borrow();
+        assert!(reports[0].item_total.is_none());
+        let ready = reports
+            .iter()
+            .find(|report| report.item_total.is_some())
+            .unwrap();
+        assert_eq!(ready.overall(), Some((0, total as u64)));
+        assert_eq!(ready.bytes, 0);
+        assert_eq!(worker.progress.items, total);
+        assert_eq!(worker.progress.item_total, Some(total));
+        let verification = worker.progress.verification.unwrap();
+        assert_eq!(verification.matched, matched);
+        assert_eq!(verification.manifests, manifests);
+        assert_eq!(worker.warnings.len(), 1);
+    }
+}
+
+#[test]
 fn verify_manifests_finds_supported_formats_and_reports_failed_manifests() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
