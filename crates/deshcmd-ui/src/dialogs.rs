@@ -2,8 +2,8 @@ use std::path::{Component, Path, PathBuf};
 
 use deshcmd_engine::{
     self as engine, Algorithm, ArchiveOperation, ArchiveSelection, Bookmark, Collision, Column,
-    Command, Entry, ExtractLayout, ExtractOptions, ManifestMode, MatchOptions, Operation,
-    PackOptions, Side, TransferOptions,
+    Command, Entry, ExtractLayout, ExtractOptions, ManifestConflict, ManifestMode, MatchOptions,
+    Operation, PackOptions, Side, TransferOptions,
 };
 use eframe::egui;
 use egui::{Align, Id, Layout, TextEdit, Ui};
@@ -44,6 +44,7 @@ pub(crate) enum Tool {
     Combine,
     Hash,
     Verify,
+    VerifyManifests,
     Benchmark,
     CopyClipboard,
     CutClipboard,
@@ -95,6 +96,7 @@ enum Kind {
     Combine,
     Hash,
     Verify,
+    VerifyManifests,
     Criteria,
     Bookmark,
     Favorites,
@@ -117,6 +119,8 @@ pub(crate) struct Dialog {
     options: TransferOptions,
     algorithm: Algorithm,
     manifest: ManifestMode,
+    manifest_conflict: ManifestConflict,
+    sidecar_conflict: ManifestConflict,
     numeric: String,
     flags: [bool; 4],
     criteria: MatchOptions,
@@ -148,6 +152,8 @@ impl Dialog {
             options: TransferOptions::default(),
             algorithm: Algorithm::default(),
             manifest: ManifestMode::default(),
+            manifest_conflict: ManifestConflict::default(),
+            sidecar_conflict: ManifestConflict::default(),
             numeric: String::new(),
             flags: [false; 4],
             criteria: MatchOptions::filename(""),
@@ -239,6 +245,18 @@ impl Dialog {
             vec![path],
         );
         dialog.description = summarize(&dialog.paths);
+        dialog
+    }
+
+    pub(crate) fn verify_manifests(side: Side, root: PathBuf) -> Self {
+        let mut dialog = Self::new(
+            Kind::VerifyManifests,
+            Tool::VerifyManifests,
+            side,
+            "Verify checksum manifests",
+            Vec::new(),
+        );
+        dialog.set_primary_path(root);
         dialog
     }
 }
@@ -491,6 +509,7 @@ pub(crate) fn tools_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
         ("Combine files…", Tool::Combine),
         ("Calculate checksums…", Tool::Hash),
         ("Verify checksums…", Tool::Verify),
+        ("Verify checksum manifests…", Tool::VerifyManifests),
         ("Hash benchmark", Tool::Benchmark),
         ("Wipe files…", Tool::Wipe),
     ] {
@@ -1043,6 +1062,13 @@ impl App {
                 self.notice("Select one file or checksum manifest");
                 None
             }
+            Tool::VerifyManifests => {
+                let root = tab
+                    .single_operand()
+                    .filter(|entry| entry.is_dir())
+                    .map_or(base, |entry| entry.path.clone());
+                Some(Dialog::verify_manifests(side, root))
+            }
             Tool::Benchmark => {
                 self.apply(
                     Action::Command(Command::QueueFor(side, Operation::Benchmark, false)),
@@ -1425,6 +1451,8 @@ impl App {
                         Kind::Wipe => "Overwrite and delete",
                         Kind::Transfer if matches!(dialog.tool, Tool::Move) => "Move",
                         Kind::Transfer => "Copy",
+                        Kind::Hash => "Calculate",
+                        Kind::VerifyManifests => "Verify",
                         Kind::Eject => "Unmount",
                         Kind::Bookmark => "Save",
                         _ if only_close => "Close",
@@ -1491,7 +1519,17 @@ impl App {
             Outcome::Close => self.cancel_dialog_read(),
             Outcome::Browse => {
                 let initial = self.engine.tab(dialog.side).base();
-                if let Some(path) = self.desktop.pick_directory(initial, "Choose destination") {
+                let (initial, title) = if dialog.kind == Kind::VerifyManifests {
+                    (
+                        dialog
+                            .primary_path_input(initial, &self.engine.home)
+                            .unwrap_or_else(|_| initial.to_path_buf()),
+                        "Choose folder or volume to scan",
+                    )
+                } else {
+                    (initial.to_path_buf(), "Choose destination")
+                };
+                if let Some(path) = self.desktop.pick_directory(&initial, title) {
                     dialog.set_primary_path(path);
                 }
                 self.dialog = Some(dialog);
@@ -2054,6 +2092,11 @@ impl App {
                 paths: paths.clone(),
                 algorithm: *algorithm,
                 mode: *manifest,
+                existing: if *manifest == ManifestMode::PerFile {
+                    dialog.sidecar_conflict
+                } else {
+                    dialog.manifest_conflict
+                },
                 output: if *manifest == ManifestMode::Single {
                     path_input()?
                 } else {
@@ -2074,6 +2117,10 @@ impl App {
                     algorithm: *algorithm,
                 })
             }
+            Kind::VerifyManifests => queue(Operation::VerifyManifests {
+                root: path_input()?,
+                pattern: dialog.secondary.trim().to_owned(),
+            }),
             Kind::Criteria => {
                 let command = match tool {
                     Tool::Find => Command::Find(side, criteria.clone()),
@@ -2147,14 +2194,23 @@ fn field(ui: &mut Ui, title: &str, value: &mut String, focus: &mut bool) {
     }
 }
 
-fn algorithm(ui: &mut Ui, algorithm: &mut Algorithm) {
-    egui::ComboBox::from_label("Checksum algorithm")
+fn algorithm(ui: &mut Ui, combo: egui::ComboBox, algorithm: &mut Algorithm) -> egui::Response {
+    combo
         .selected_text(algorithm.label())
         .show_ui(ui, |ui| {
             for candidate in Algorithm::ALL {
                 ui.selectable_value(algorithm, candidate, candidate.label());
             }
-        });
+        })
+        .response
+}
+
+fn checksum_tip(ui: &mut Ui, text: impl Into<String>) {
+    let line_height = ui.fonts_mut(|fonts| fonts.row_height(&egui::FontId::proportional(12.)));
+    ui.scope(|ui| {
+        ui.set_min_height(2. * line_height);
+        ui.label(label(text, 12., SUB));
+    });
 }
 
 fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
@@ -2170,6 +2226,8 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
         options,
         algorithm: checksum,
         manifest,
+        manifest_conflict,
+        sidecar_conflict,
         numeric,
         flags,
         criteria,
@@ -2181,8 +2239,12 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
     } = dialog;
     if !description.is_empty() && !matches!(kind, Kind::Bookmark | Kind::HelpDetail | Kind::Inspect)
     {
-        ui.add(egui::Label::new(mono(description.as_str(), 12., SUB)).truncate())
-            .on_hover_text(description.as_str());
+        ui.add(
+            egui::Label::new(mono(description.as_str(), 12., SUB))
+                .truncate()
+                .show_tooltip_when_elided(false),
+        )
+        .on_hover_text(description.as_str());
     }
     match kind {
         Kind::Pack => {
@@ -2464,8 +2526,15 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
             }
         }
         Kind::Hash => {
+            if !description.is_empty() {
+                ui.separator();
+            }
             let previous = *checksum;
-            algorithm(ui, checksum);
+            ui.horizontal(|ui| {
+                let caption = ui.label(label("Algorithm", 12., SUB).strong());
+                algorithm(ui, egui::ComboBox::from_id_salt("hash_algorithm"), checksum)
+                    .labelled_by(caption.id);
+            });
             if previous != *checksum && primary.ends_with(previous.extension()) {
                 if let Some(path) = primary_path
                     && *primary == path_label(path)
@@ -2482,12 +2551,87 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
                 ui.selectable_value(manifest, ManifestMode::PerFile, "Per file");
                 ui.selectable_value(manifest, ManifestMode::PerDirectory, "Per folder");
             });
+            let extension = checksum.extension();
+            let tip = match manifest {
+                ManifestMode::Single => "Write all selected checksums to one manifest.".into(),
+                ManifestMode::PerFile => format!(
+                    "Write a separate manifest next to each file, such as report.pdf.{extension}."
+                ),
+                ManifestMode::PerDirectory => format!(
+                    "Write one checksums.{extension} in each folder containing selected files. Selecting a folder includes its subfolders."
+                ),
+            };
+            checksum_tip(ui, tip);
             if *manifest == ManifestMode::Single {
                 field(ui, "Manifest path", primary, focus);
             }
+            ui.add_space(8.);
+            let per_file = *manifest == ManifestMode::PerFile;
+            let (heading, policy, options) = if per_file {
+                (
+                    "If a checksum file already exists",
+                    sidecar_conflict,
+                    [
+                        (
+                            ManifestConflict::Stop,
+                            "Stop",
+                            "Stop if a checksum file exists.",
+                        ),
+                        (
+                            ManifestConflict::Skip,
+                            "Skip",
+                            "Keep existing checksum files.",
+                        ),
+                        (
+                            ManifestConflict::Overwrite,
+                            "Overwrite",
+                            "Recalculate and replace existing checksum files.",
+                        ),
+                    ],
+                )
+            } else {
+                (
+                    "If a manifest already exists",
+                    manifest_conflict,
+                    [
+                        (
+                            ManifestConflict::Stop,
+                            "Stop",
+                            "Stop if an output manifest already exists.",
+                        ),
+                        (
+                            ManifestConflict::Append,
+                            "Append",
+                            "Add missing entries and keep existing checksums.",
+                        ),
+                        (
+                            ManifestConflict::Update,
+                            "Update",
+                            "Refresh selected entries, add missing ones, and keep the rest.",
+                        ),
+                    ],
+                )
+            };
+            ui.label(label(heading, 12., SUB).strong());
+            ui.horizontal_wrapped(|ui| {
+                for (value, name, _) in options {
+                    ui.selectable_value(policy, value, name);
+                }
+            });
+            if let Some((_, _, tip)) = options.iter().find(|(value, _, _)| value == policy) {
+                if per_file {
+                    checksum_tip(ui, *tip);
+                } else {
+                    ui.label(label(*tip, 12., SUB));
+                }
+            }
         }
         Kind::Verify => {
-            algorithm(ui, checksum);
+            algorithm(
+                ui,
+                egui::ComboBox::from_label("Checksum algorithm"),
+                checksum,
+            );
             ui.checkbox(
                 &mut flags[0],
                 "Read expected values from the selected manifest",
@@ -2495,6 +2639,19 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
             if !flags[0] {
                 field(ui, "Expected checksum", primary, focus);
             }
+        }
+        Kind::VerifyManifests => {
+            field(ui, "Folder or volume", primary, &mut false);
+            if ui.small_button("Browse…").clicked() {
+                *outcome = Outcome::Browse;
+            }
+            ui.add_space(8.);
+            field(ui, "Manifest filename pattern (optional)", secondary, focus);
+            ui.label(label(
+                "Scans subfolders and detects the algorithm from the file extension. Leave blank for all supported extensions, or enter a pattern such as checksums*.blake3.",
+                12.,
+                SUB,
+            ));
         }
         Kind::Criteria => {
             field(
@@ -2901,6 +3058,113 @@ fn describe(entry: &Entry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_checksum_folder_name_shows_one_tooltip() {
+        let folder = "selected-folder-".repeat(12);
+        let mut dialog = Dialog::new(
+            Kind::Hash,
+            Tool::Hash,
+            Side::Left,
+            "Calculate checksums",
+            vec![PathBuf::from(&folder)],
+        );
+        dialog.description = summarize(&dialog.paths);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| {
+            style.interaction.tooltip_delay = 0.;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut draw = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480., 400.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        draw_fields(ui, &mut dialog, &mut Outcome::None);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let initial = draw(vec![]);
+        let summary_position = initial
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.elided && text.galley.text() == folder => {
+                    Some(text.pos + egui::vec2(4., 4.))
+                }
+                _ => None,
+            })
+            .expect("folder name should be truncated");
+        draw(vec![egui::Event::PointerMoved(summary_position)]);
+        let hovered = draw(vec![]);
+        let tooltips = hovered
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if !text.galley.elided && text.galley.text() == folder)
+            })
+            .count();
+        assert_eq!(tooltips, 1);
+    }
+
+    #[test]
+    fn checksum_layout_keeps_policy_position_stable_across_output_tips() {
+        let ctx = egui::Context::default();
+        let mut dialog = Dialog::new(
+            Kind::Hash,
+            Tool::Hash,
+            Side::Left,
+            "Calculate checksums",
+            vec![PathBuf::from("Reports")],
+        );
+        dialog.description = summarize(&dialog.paths);
+        let mut draw = |mode| {
+            dialog.manifest = mode;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480., 400.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        draw_fields(ui, &mut dialog, &mut Outcome::None);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                    _ => None,
+                })
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let per_file = draw(ManifestMode::PerFile);
+        let per_folder = draw(ManifestMode::PerDirectory);
+        assert!(per_file.contains_key("Skip") && per_file.contains_key("Overwrite"));
+        assert!(per_folder.contains_key("Append") && per_folder.contains_key("Update"));
+        assert!(per_file["Algorithm"].x < per_file[Algorithm::default().label()].x);
+        assert!(
+            (per_file["If a checksum file already exists"].y
+                - per_folder["If a manifest already exists"].y)
+                .abs()
+                <= 1.
+        );
+    }
 
     pub(super) fn draw_dialog(app: &mut App, ctx: &egui::Context, key: Option<egui::Key>) {
         let events = key

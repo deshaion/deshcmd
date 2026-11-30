@@ -706,6 +706,7 @@ fn verified_copy_split_join_and_manifest_round_trip() {
                 output: manifest.clone(),
                 algorithm,
                 mode: ManifestMode::Single,
+                existing: Default::default(),
             },
         );
         assert_eq!(engine.jobs.last().unwrap().state, JobState::Done);

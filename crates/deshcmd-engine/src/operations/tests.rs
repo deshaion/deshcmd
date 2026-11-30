@@ -253,6 +253,7 @@ fn all_checksum_algorithms_generate_verifiable_manifests() {
             output: output.clone(),
             algorithm,
             mode: ManifestMode::Single,
+            existing: ManifestConflict::Stop,
         };
         assert_eq!(succeeded(hash), "Wrote 1 checksum manifest(s) for 1 files");
         let manifest = fs::read_to_string(&output).unwrap();
@@ -303,6 +304,303 @@ fn all_checksum_algorithms_generate_verifiable_manifests() {
 }
 
 #[test]
+fn verification_reports_file_totals_before_hashing_single_and_multiple_manifests() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let first = root.join("first.md5");
+    let second = root.join("second.md5");
+    fs::write(root.join("good.txt"), b"abc").unwrap();
+    fs::write(root.join("changed.txt"), b"def").unwrap();
+    let digest = "900150983cd24fb0d6963f7d28e17f72";
+    fs::write(
+        &first,
+        format!("{digest}  good.txt\n{digest}  changed.txt\n"),
+    )
+    .unwrap();
+    fs::write(&second, format!("{digest}  good.txt\n")).unwrap();
+
+    for (operation, total, matched, manifests) in [
+        (
+            Operation::Verify {
+                source: first,
+                expected: None,
+                algorithm: Algorithm::Md5,
+            },
+            2,
+            1,
+            None,
+        ),
+        (
+            Operation::VerifyManifests {
+                root: root.to_path_buf(),
+                pattern: String::new(),
+            },
+            3,
+            2,
+            Some((2, 2)),
+        ),
+    ] {
+        let reports = std::cell::RefCell::new(Vec::new());
+        let mut worker = Worker {
+            control: Arc::default(),
+            progress: Progress::default(),
+            report: &|progress| reports.borrow_mut().push(progress),
+            conflict: &|_| panic!("Unexpected conflict"),
+            last_report: Instant::now(),
+            warnings: Vec::new(),
+        };
+        worker.run(operation).unwrap();
+        let reports = reports.borrow();
+        assert!(reports[0].item_total.is_none());
+        let ready = reports
+            .iter()
+            .find(|report| report.item_total.is_some())
+            .unwrap();
+        assert_eq!(ready.overall(), Some((0, total as u64)));
+        assert_eq!(ready.bytes, 0);
+        assert_eq!(worker.progress.items, total);
+        assert_eq!(worker.progress.item_total, Some(total));
+        let verification = worker.progress.verification.unwrap();
+        assert_eq!(verification.matched, matched);
+        assert_eq!(verification.manifests, manifests);
+        assert_eq!(worker.warnings.len(), 1);
+    }
+}
+
+#[test]
+fn verify_manifests_finds_supported_formats_and_reports_failed_manifests() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(root.join("payload.txt"), b"abc").unwrap();
+    fs::write(nested.join("with spaces.txt"), b"abc").unwrap();
+    fs::write(
+        nested.join("CHECKSUMS-valid.MD5"),
+        "900150983cd24fb0d6963f7d28e17f72  ../payload.txt\n",
+    )
+    .unwrap();
+    fs::write(nested.join("other.sfv"), "with spaces.txt 352441c2\n").unwrap();
+    fs::write(nested.join("checksums-bad.md5"), "broken manifest\n").unwrap();
+    fs::write(nested.join("checksums.txt"), "ordinary text\n").unwrap();
+    fs::write(root.join("checksums-wrong.md5"), "1234  payload.txt\n").unwrap();
+    let verify = |pattern: &str| Operation::VerifyManifests {
+        root: root.to_path_buf(),
+        pattern: pattern.into(),
+    };
+
+    assert_eq!(
+        succeeded(verify("checksums-valid.md5;*.sfv")),
+        "Verified 2 of 2 checksum manifests"
+    );
+    let (result, warnings) = execute(verify(""));
+    assert_eq!(result.unwrap(), "Verified 2 of 4 checksum manifests");
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("checksums-bad.md5"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("checksum mismatch"))
+    );
+    assert!(
+        execute(verify("*.blake3"))
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("No checksum manifests")
+    );
+    assert!(
+        execute(verify("["))
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid checksum filename pattern")
+    );
+}
+
+#[test]
+fn verify_manifests_reports_references_outside_the_selected_folder() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("selected");
+    fs::create_dir(&root).unwrap();
+    let outside = fixture.path().join("outside.txt");
+    fs::write(&outside, b"abc").unwrap();
+    let manifest = root.join("checksums.md5");
+    let digest = "900150983cd24fb0d6963f7d28e17f72";
+    fs::write(&manifest, format!("{digest}  ../outside.txt\n")).unwrap();
+    let operation = Operation::VerifyManifests {
+        root: root.clone(),
+        pattern: String::new(),
+    };
+    let (result, warnings) = execute(operation.clone());
+    assert_eq!(result.unwrap(), "Verified 0 of 1 checksum manifests");
+    assert!(warnings[0].contains("outside the selected folder"));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+        fs::write(&manifest, format!("{digest}  link.txt\n")).unwrap();
+        let (result, warnings) = execute(operation);
+        assert_eq!(result.unwrap(), "Verified 0 of 1 checksum manifests");
+        assert!(warnings[0].contains("outside the selected folder"));
+    }
+}
+
+#[test]
+fn checksum_manifest_append_and_update_keep_other_entries() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let file = nested.join("file  name.txt");
+    let other = root.join("other.txt");
+    let manifest = nested.join("checksums.md5");
+    fs::write(&file, b"abc").unwrap();
+    fs::write(&other, b"def").unwrap();
+    let initial = "\u{feff}; comment\r\n0000 *./file  name.txt\r\n0000  unselected.txt";
+    fs::write(&manifest, initial).unwrap();
+    let hash = |existing| Operation::Hash {
+        paths: vec![root.to_path_buf()],
+        output: PathBuf::new(),
+        algorithm: Algorithm::Md5,
+        mode: ManifestMode::PerDirectory,
+        existing,
+    };
+
+    assert!(succeeded(hash(ManifestConflict::Append)).contains("Kept 1"));
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(root.join("checksums.md5")).unwrap(),
+        "4ed9407630eb1000c0f6b63842defa7d  other.txt\n"
+    );
+
+    let new = nested.join("new.txt");
+    fs::write(&new, b"def").unwrap();
+    succeeded(hash(ManifestConflict::Append));
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        format!("{initial}\n4ed9407630eb1000c0f6b63842defa7d  new.txt\n")
+    );
+
+    succeeded(hash(ManifestConflict::Update));
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        "\u{feff}; comment\r\n0000  unselected.txt\n900150983cd24fb0d6963f7d28e17f72  file  name.txt\n4ed9407630eb1000c0f6b63842defa7d  new.txt\n"
+    );
+
+    fs::write(&manifest, "unexpected contents").unwrap();
+    assert!(execute(hash(ManifestConflict::Update)).0.is_err());
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        "unexpected contents"
+    );
+}
+
+#[test]
+fn checksum_manifest_updates_sfv_without_hashing_its_output() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let source = root.join("file with spaces.txt");
+    fs::write(source, b"abc").unwrap();
+    let single = root.join("list.sfv");
+    fs::write(&single, "; SFV\nfile with spaces.txt 00000000\n").unwrap();
+    succeeded(Operation::Hash {
+        paths: vec![root.to_path_buf()],
+        output: single.clone(),
+        algorithm: Algorithm::Sfv,
+        mode: ManifestMode::Single,
+        existing: ManifestConflict::Update,
+    });
+    assert_eq!(
+        fs::read_to_string(&single).unwrap(),
+        "; SFV\nfile with spaces.txt 352441c2\n"
+    );
+}
+
+#[test]
+fn per_file_checksum_policies_stop_skip_or_overwrite_existing_sidecars() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let sidecar = root.join("report.txt.md5");
+    let missing_sidecar = root.join("new.txt.md5");
+    fs::write(root.join("report.txt"), b"abc").unwrap();
+    fs::write(root.join("new.txt"), b"def").unwrap();
+    fs::write(&sidecar, "old sidecar contents").unwrap();
+    let hash = |existing| Operation::Hash {
+        paths: vec![root.to_path_buf()],
+        output: PathBuf::new(),
+        algorithm: Algorithm::Md5,
+        mode: ManifestMode::PerFile,
+        existing,
+    };
+
+    assert!(
+        execute(hash(ManifestConflict::Stop))
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("already exists")
+    );
+    assert!(!missing_sidecar.exists());
+    assert!(succeeded(hash(ManifestConflict::Skip)).contains("Kept 1 existing checksum file"));
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap(),
+        "old sidecar contents"
+    );
+    assert_eq!(
+        fs::read_to_string(&missing_sidecar).unwrap(),
+        "4ed9407630eb1000c0f6b63842defa7d  new.txt\n"
+    );
+
+    succeeded(hash(ManifestConflict::Overwrite));
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap(),
+        "900150983cd24fb0d6963f7d28e17f72  report.txt\n"
+    );
+    assert!(!root.join("report.txt.md5.md5").exists());
+}
+
+#[test]
+fn checksum_manifest_update_keeps_an_edit_made_during_calculation() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source.txt");
+    let output = fixture.path().join("checksums.md5");
+    fs::write(&source, b"abc").unwrap();
+    fs::write(&output, "0000  source.txt\n").unwrap();
+    let edited = "; external edit\n0000  source.txt\n";
+    let report = |progress: Progress| {
+        if progress.current == source.to_string_lossy() {
+            fs::write(&output, edited).unwrap();
+        }
+    };
+    let mut worker = Worker {
+        control: Arc::default(),
+        progress: Progress::default(),
+        report: &report,
+        conflict: &|_| panic!("Unexpected conflict"),
+        last_report: Instant::now() - Duration::from_secs(1),
+        warnings: Vec::new(),
+    };
+
+    let error = worker
+        .run(Operation::Hash {
+            paths: vec![source.clone()],
+            output: output.clone(),
+            algorithm: Algorithm::Md5,
+            mode: ManifestMode::Single,
+            existing: ManifestConflict::Update,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("changed during calculation"));
+    assert_eq!(fs::read_to_string(output).unwrap(), edited);
+    assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn checksum_manifest_modes_keep_paths_relative_and_surface_bad_entries() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -319,6 +617,7 @@ fn checksum_manifest_modes_keep_paths_relative_and_surface_bad_entries() {
         output: output.clone(),
         algorithm,
         mode,
+        existing: ManifestConflict::Stop,
     };
     let verify = |source, expected| Operation::Verify {
         source,
@@ -714,6 +1013,7 @@ fn links_and_manifests_use_the_real_parent_when_written_through_a_symlink() {
         output: output.clone(),
         algorithm: Algorithm::Md5,
         mode: ManifestMode::Single,
+        existing: ManifestConflict::Stop,
     });
     assert_eq!(
         fs::read_to_string(&output).unwrap(),

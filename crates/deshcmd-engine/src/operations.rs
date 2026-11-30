@@ -204,6 +204,21 @@ pub enum ManifestMode {
     PerDirectory,
 }
 
+/// How to handle a checksum manifest that already exists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ManifestConflict {
+    #[default]
+    Stop,
+    /// Leave an existing checksum file untouched.
+    Skip,
+    /// Recalculate and replace an existing checksum file.
+    Overwrite,
+    /// Add checksums for files without an entry.
+    Append,
+    /// Refresh checksums for selected files and add missing entries.
+    Update,
+}
+
 #[derive(Clone, Debug)]
 pub enum Operation {
     Archive(crate::ArchiveOperation),
@@ -259,11 +274,16 @@ pub enum Operation {
         output: PathBuf,
         algorithm: Algorithm,
         mode: ManifestMode,
+        existing: ManifestConflict,
     },
     Verify {
         source: PathBuf,
         expected: Option<String>,
         algorithm: Algorithm,
+    },
+    VerifyManifests {
+        root: PathBuf,
+        pattern: String,
     },
     Benchmark,
     ReplaceContent {
@@ -302,6 +322,7 @@ impl Operation {
             Self::Combine { .. } => "Combine files",
             Self::Hash { .. } => "Calculate checksums",
             Self::Verify { .. } => "Verify checksums",
+            Self::VerifyManifests { .. } => "Verify checksum manifests",
             Self::Benchmark => "Hash benchmark",
             Self::ReplaceContent { .. } => "Replace text",
             Self::Export { .. } => "Export list",
@@ -326,9 +347,9 @@ impl Operation {
             Self::Mkdir(path) | Self::Create(path) | Self::Export { output: path, .. } => {
                 (&[], Some(path))
             }
-            Self::Comment { path, .. } | Self::Verify { source: path, .. } => {
-                (std::slice::from_ref(path), None)
-            }
+            Self::Comment { path, .. }
+            | Self::Verify { source: path, .. }
+            | Self::VerifyManifests { root: path, .. } => (std::slice::from_ref(path), None),
             Self::Delete { paths, .. }
             | Self::Wipe { paths, .. }
             | Self::Properties { paths, .. }
@@ -400,6 +421,25 @@ pub struct Progress {
     pub file_total: u64,
     pub items: usize,
     pub item_total: Option<usize>,
+    pub verification: Option<VerificationProgress>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VerificationProgress {
+    pub matched: usize,
+    /// Manifests processed and found during a recursive verification.
+    pub manifests: Option<(usize, usize)>,
+}
+
+struct ChecksumEntry {
+    filename: PathBuf,
+    expected: String,
+}
+
+struct ChecksumManifest {
+    folder: PathBuf,
+    algorithm: Algorithm,
+    entries: Vec<ChecksumEntry>,
 }
 
 impl Progress {
@@ -530,9 +570,13 @@ impl Worker<'_> {
 
     fn emit(&mut self) {
         if self.last_report.elapsed().as_millis() >= 60 {
-            (self.report)(self.progress.clone());
-            self.last_report = std::time::Instant::now();
+            self.report_progress();
         }
+    }
+
+    fn report_progress(&mut self) {
+        (self.report)(self.progress.clone());
+        self.last_report = std::time::Instant::now();
     }
 
     fn add_bytes(&mut self, count: usize) {
@@ -736,12 +780,16 @@ impl Worker<'_> {
                 output,
                 algorithm,
                 mode,
-            } => self.manifest(paths, &output, algorithm, mode)?,
+                existing,
+            } => self.manifest(paths, &output, algorithm, mode, existing)?,
             Operation::Verify {
                 source,
                 expected,
                 algorithm,
             } => self.verify(&source, expected.as_deref(), algorithm)?,
+            Operation::VerifyManifests { root, pattern } => {
+                self.verify_manifests(&root, &pattern)?
+            }
             Operation::Benchmark => self.benchmark()?,
             Operation::ReplaceContent { files, options } => {
                 let replacement = crate::search::ReplaceContent::compile(&options)?;
@@ -761,7 +809,6 @@ impl Worker<'_> {
                 format!("Saved {}", name(&output))
             }
         };
-        (self.report)(self.progress.clone());
         Ok(message)
     }
 }
@@ -880,11 +927,15 @@ fn relative_to(from: &Path, to: &Path) -> io::Result<PathBuf> {
     } else {
         fs::canonicalize(to)?
     };
+    Ok(relative_path(from, &to))
+}
+
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
     let left: Vec<_> = from.components().collect();
     let right: Vec<_> = to.components().collect();
     let shared = left.iter().zip(&right).take_while(|(a, b)| a == b).count();
     if shared == 0 {
-        return Ok(to);
+        return to.to_path_buf();
     }
     let mut path = PathBuf::new();
     for _ in shared..left.len() {
@@ -893,6 +944,43 @@ fn relative_to(from: &Path, to: &Path) -> io::Result<PathBuf> {
     path.extend(&right[shared..]);
     if path.as_os_str().is_empty() {
         path.push(".");
+    }
+    path
+}
+
+fn checksum_entry(line: &str, sfv: bool) -> io::Result<Option<(&str, &str)>> {
+    let line = line.trim_start_matches('\u{feff}');
+    if line.trim().is_empty() || line.starts_with(['#', ';']) {
+        return Ok(None);
+    }
+    let entry = if sfv {
+        line.rsplit_once(char::is_whitespace)
+            .map(|(filename, digest)| (digest, filename.trim_end()))
+    } else {
+        line.split_once(' ').and_then(|(digest, filename)| {
+            filename
+                .strip_prefix([' ', '*'])
+                .map(|filename| (digest, filename))
+        })
+    };
+    match entry {
+        Some((digest, filename))
+            if !digest.is_empty()
+                && !filename.is_empty()
+                && digest.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            Ok(Some((digest, filename)))
+        }
+        _ => Err(io::Error::other("Invalid checksum manifest entry")),
+    }
+}
+
+fn checksum_path_in_root(path: &Path, root: &Path) -> io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if !path.starts_with(root) {
+        return Err(io::Error::other(
+            "Path is outside the selected folder or volume",
+        ));
     }
     Ok(path)
 }
@@ -2044,12 +2132,8 @@ impl Worker<'_> {
     }
 
     fn digest(&mut self, source: &Path, algorithm: Algorithm) -> io::Result<String> {
-        let mut file = File::open(source)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::other("Checksums require regular files"));
-        }
-        self.update(source, meta.len());
+        let mut file = crate::listing::open_regular_file(source)?;
+        self.update(source, file.metadata()?.len());
         let mut state = HashState::new(algorithm);
         let mut data = vec![0; 256 * 1024];
         loop {
@@ -2070,10 +2154,17 @@ impl Worker<'_> {
         output: &Path,
         algorithm: Algorithm,
         mode: ManifestMode,
+        existing: ManifestConflict,
     ) -> io::Result<String> {
         let mut by_output: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> = Default::default();
         let mut seen = std::collections::HashSet::new();
-        let mut total = 0_u64;
+        let extension = format!(".{}", algorithm.extension());
+        let folder_manifest = format!("checksums{extension}");
+        let single_base = if mode == ManifestMode::Single {
+            Some(parent(output)?.canonicalize()?)
+        } else {
+            None
+        };
         for path in paths {
             for entry in walkdir::WalkDir::new(&path).sort_by_file_name() {
                 self.control.check()?;
@@ -2083,36 +2174,66 @@ impl Worker<'_> {
                 }
                 let path = entry.into_path();
                 let manifest = match mode {
-                    ManifestMode::Single => output.to_path_buf(),
+                    ManifestMode::Single => {
+                        if path.file_name() == output.file_name()
+                            && Some(&parent(&path)?.canonicalize()?) == single_base.as_ref()
+                        {
+                            continue;
+                        }
+                        output.to_path_buf()
+                    }
                     ManifestMode::PerFile => {
                         let mut filename = path.file_name().unwrap_or_default().to_owned();
-                        filename.push(format!(".{}", algorithm.extension()));
+                        filename.push(&extension);
                         path.with_file_name(filename)
                     }
                     ManifestMode::PerDirectory => {
-                        parent(&path)?.join(format!("checksums.{}", algorithm.extension()))
+                        if path
+                            .file_name()
+                            .is_some_and(|name| name == folder_manifest.as_str())
+                        {
+                            continue;
+                        }
+                        parent(&path)?.join(&folder_manifest)
                     }
                 };
-                total = total.saturating_add(path.metadata()?.len());
                 by_output.entry(manifest).or_default().push(path);
             }
+        }
+        if mode == ManifestMode::PerFile {
+            // A recursive selection can contain sidecars produced by an earlier run.
+            let sidecars: std::collections::HashSet<_> = by_output
+                .keys()
+                .filter(|path| seen.contains(*path))
+                .cloned()
+                .collect();
+            by_output.retain(|_, paths| !sidecars.contains(&paths[0]));
         }
         if by_output.is_empty() {
             return Err(io::Error::other("No regular files found"));
         }
-        if let Some(existing) = by_output.keys().find(|path| exists(path)) {
+        if existing == ManifestConflict::Stop
+            && let Some(path) = by_output.keys().find(|path| exists(path))
+        {
             return Err(io::Error::other(format!(
                 "{} already exists",
-                crate::path_label(existing)
+                crate::path_label(path)
             )));
         }
+        let mut total = 0_u64;
+        for path in by_output.values().flatten() {
+            self.control.check()?;
+            total = total.saturating_add(path.metadata()?.len());
+        }
         self.progress.total = Some(total);
-        let count = by_output.len();
+        let mut count = 0;
+        let mut skipped = 0;
         for (manifest, paths) in by_output {
             let folder = parent(&manifest)?;
             let relative_base = folder.canonicalize()?;
-            let mut temporary = NamedTempFile::new_in(folder)?;
+            let mut pending = std::collections::BTreeMap::new();
             for path in paths {
+                self.control.check()?;
                 let relative = relative_to(&relative_base, &path)?;
                 let path_text = relative
                     .to_str()
@@ -2122,21 +2243,180 @@ impl Worker<'_> {
                         "Checksum manifests require single-line paths",
                     ));
                 }
-                let digest = self.digest(&path, algorithm)?;
-                if algorithm == Algorithm::Sfv {
-                    writeln!(temporary, "{path_text} {digest}")?;
-                } else {
-                    writeln!(temporary, "{digest}  {path_text}")?;
-                }
-                self.finish_item();
+                pending.insert(relative, path);
             }
-            self.control.check()?;
-            commit(temporary, &manifest, false)?;
+            let (written, kept) =
+                self.write_manifest(&manifest, &relative_base, pending, algorithm, existing)?;
+            count += usize::from(written);
+            skipped += kept;
         }
-        Ok(format!(
+        let mut summary = format!(
             "Wrote {count} checksum manifest(s) for {} files",
             self.progress.items
-        ))
+        );
+        if skipped > 0 {
+            let kept = if existing == ManifestConflict::Skip {
+                "checksum file(s)"
+            } else {
+                "checksum(s)"
+            };
+            summary.push_str(&format!(" · Kept {skipped} existing {kept}"));
+        }
+        Ok(summary)
+    }
+
+    fn write_manifest(
+        &mut self,
+        manifest: &Path,
+        relative_base: &Path,
+        mut pending: std::collections::BTreeMap<PathBuf, PathBuf>,
+        algorithm: Algorithm,
+        existing: ManifestConflict,
+    ) -> io::Result<(bool, usize)> {
+        let folder = parent(manifest)?;
+        let mut skipped = 0;
+        let mut needs_newline = false;
+        let previous = if existing == ManifestConflict::Stop {
+            None
+        } else {
+            match manifest.symlink_metadata() {
+                Ok(_) if existing == ManifestConflict::Skip => {
+                    for path in pending.values() {
+                        self.control.check()?;
+                        let size = path.metadata()?.len();
+                        self.progress.total =
+                            self.progress.total.map(|total| total.saturating_sub(size));
+                    }
+                    return Ok((false, pending.len()));
+                }
+                Ok(meta) if meta.is_file() => Some(meta),
+                Ok(_) => {
+                    return Err(io::Error::other(format!(
+                        "{} must be a regular checksum manifest",
+                        crate::path_label(manifest)
+                    )));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        };
+        let mut temporary = NamedTempFile::new_in(folder)?;
+        if let Some(meta) = &previous
+            && matches!(
+                existing,
+                ManifestConflict::Append | ManifestConflict::Update
+            )
+        {
+            let file = File::open(manifest)?;
+            if !same_metadata(meta, &file.metadata()?) {
+                return Err(io::Error::other(
+                    "Checksum manifest changed during calculation",
+                ));
+            }
+            let mut reader = BufReader::new(file);
+            let mut line = String::new();
+            let mut first = true;
+            while reader.read_line(&mut line)? != 0 {
+                self.control.check()?;
+                let raw = if first && let Some(rest) = line.strip_prefix('\u{feff}') {
+                    temporary.write_all("\u{feff}".as_bytes())?;
+                    rest
+                } else {
+                    line.as_str()
+                };
+                first = false;
+                let entry = checksum_entry(
+                    raw.trim_end_matches(['\r', '\n']),
+                    algorithm == Algorithm::Sfv,
+                )
+                .map_err(|error| {
+                    io::Error::other(format!("{}: {error}", crate::path_label(manifest)))
+                })?;
+                let filename = entry.map(|(_, name)| Path::new(name));
+                let relative = filename
+                    .filter(|path| path.is_absolute())
+                    .map(|path| relative_path(relative_base, path));
+                let key = relative
+                    .as_deref()
+                    .or(filename)
+                    .map(|path| path.strip_prefix(".").unwrap_or(path));
+                let keep = match (existing, key) {
+                    (ManifestConflict::Append, Some(key)) => {
+                        if let Some(path) = pending.remove(key) {
+                            let size = path.metadata()?.len();
+                            self.progress.total =
+                                self.progress.total.map(|total| total.saturating_sub(size));
+                            skipped += 1;
+                        }
+                        true
+                    }
+                    (ManifestConflict::Update, Some(key)) => !pending.contains_key(key),
+                    _ => true,
+                };
+                if keep && !raw.is_empty() {
+                    temporary.write_all(raw.as_bytes())?;
+                    needs_newline = !raw.ends_with('\n');
+                }
+                line.clear();
+            }
+        }
+        if pending.is_empty() {
+            return Ok((false, skipped));
+        }
+        if needs_newline {
+            writeln!(temporary)?;
+        }
+        let entry_count = pending.len();
+        for (relative, path) in pending {
+            let digest = self.digest(&path, algorithm)?;
+            let path_text = relative.display();
+            if algorithm == Algorithm::Sfv {
+                writeln!(temporary, "{path_text} {digest}")?;
+            } else {
+                writeln!(temporary, "{digest}  {path_text}")?;
+            }
+            if existing != ManifestConflict::Skip {
+                self.finish_item();
+            }
+        }
+        self.control.check()?;
+        if let Some(meta) = previous {
+            // Keep the final check and replacement together for concurrent checksum jobs.
+            static REPLACE_MANIFEST: Mutex<()> = Mutex::new(());
+            let _guard = REPLACE_MANIFEST
+                .lock()
+                .map_err(|_| io::Error::other("Checksum manifest lock is unavailable"))?;
+            let current = manifest.symlink_metadata()?;
+            if !same_metadata(&meta, &current) {
+                return Err(io::Error::other(
+                    "Checksum manifest changed during calculation",
+                ));
+            }
+            if current.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Checksum manifest is read-only",
+                ));
+            }
+            temporary.as_file().set_permissions(current.permissions())?;
+            self.control.check()?;
+            commit(temporary, manifest, true)?;
+        } else {
+            match commit(temporary, manifest, false) {
+                Err(error)
+                    if existing == ManifestConflict::Skip
+                        && error.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    return Ok((false, entry_count));
+                }
+                result => result?,
+            }
+            if existing == ManifestConflict::Skip {
+                self.progress.items += entry_count;
+                self.emit();
+            }
+        }
+        Ok((true, skipped))
     }
 
     fn verify(
@@ -2145,50 +2425,181 @@ impl Worker<'_> {
         expected: Option<&str>,
         algorithm: Algorithm,
     ) -> io::Result<String> {
+        self.progress.verification = Some(VerificationProgress::default());
         if let Some(expected) = expected {
-            self.progress.total = Some(source.metadata()?.len());
-            let digest = self.digest(source, algorithm)?;
-            if !digest.eq_ignore_ascii_case(expected.trim()) {
+            self.progress.item_total = Some(1);
+            self.update(source, 0);
+            self.report_progress();
+            let digest = match self.digest(source, algorithm) {
+                Ok(digest) => digest,
+                Err(error) => {
+                    if !self.control.cancelled() {
+                        self.finish_item();
+                    }
+                    return Err(error);
+                }
+            };
+            let matched = digest.eq_ignore_ascii_case(expected.trim());
+            self.progress.verification = Some(VerificationProgress {
+                matched: usize::from(matched),
+                manifests: None,
+            });
+            self.finish_item();
+            if !matched {
                 return Err(io::Error::other(format!(
                     "Checksum mismatch · actual {digest}"
                 )));
             }
             return Ok(format!("Verified {} · {digest}", name(source)));
         }
-        let folder = parent(source)?;
-        let reader = BufReader::new(File::open(source)?);
-        let mut matched = 0;
-        let mut checked = 0;
+        self.update(source, 0);
+        self.report_progress();
+        let manifest = self.read_checksum_manifest(source, algorithm, None)?;
+        let total = manifest.entries.len();
+        self.progress.item_total = Some(total);
+        self.report_progress();
+        let matched = self.verify_entries(manifest, None)?;
+        Ok(format!("Verified {matched} of {total} files"))
+    }
+
+    fn verify_manifests(&mut self, root: &Path, pattern: &str) -> io::Result<String> {
+        let mask = crate::listing::compile_mask(pattern, false).map_err(|error| {
+            io::Error::other(format!("Invalid checksum filename pattern: {error}"))
+        })?;
+        let root = root.canonicalize()?;
+        if !root.is_dir() {
+            return Err(io::Error::other("Choose a folder or volume to scan"));
+        }
+        self.progress.verification = Some(VerificationProgress {
+            matched: 0,
+            manifests: Some((0, 0)),
+        });
+        self.update(&root, 0);
+        self.report_progress();
+        let mut manifests = Vec::new();
+        let mut found = 0;
+        let mut total = 0;
+        for entry in walkdir::WalkDir::new(&root).same_file_system(cfg!(any(unix, windows))) {
+            self.control.check()?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.warnings.push(error.to_string());
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file()
+                || mask
+                    .as_ref()
+                    .is_some_and(|mask| !mask.is_match(entry.file_name()))
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Some(algorithm) = Algorithm::from_path(path) else {
+                continue;
+            };
+            found += 1;
+            if let Some(progress) = &mut self.progress.verification {
+                progress.manifests = Some((0, found));
+            }
+            self.update(path, 0);
+            match self.read_checksum_manifest(path, algorithm, Some(&root)) {
+                Ok(manifest) => {
+                    total += manifest.entries.len();
+                    manifests.push(manifest);
+                }
+                Err(error) if self.control.cancelled() => return Err(error),
+                Err(error) => self
+                    .warnings
+                    .push(format!("{}: {error}", crate::path_label(path))),
+            }
+        }
+        self.control.check()?;
+        if found == 0 {
+            return Err(io::Error::other(
+                "No checksum manifests with supported extensions matched",
+            ));
+        }
+        let mut processed = found - manifests.len();
+        self.progress.item_total = Some(total);
+        if let Some(progress) = &mut self.progress.verification {
+            progress.manifests = Some((processed, found));
+        }
+        self.report_progress();
+        let mut verified = 0;
+        for manifest in manifests {
+            let count = manifest.entries.len();
+            let matched = self.verify_entries(manifest, Some(&root))?;
+            verified += usize::from(matched == count);
+            processed += 1;
+            if let Some(progress) = &mut self.progress.verification {
+                progress.manifests = Some((processed, found));
+            }
+            self.emit();
+        }
+        Ok(format!("Verified {verified} of {found} checksum manifests"))
+    }
+
+    fn read_checksum_manifest(
+        &self,
+        source: &Path,
+        algorithm: Algorithm,
+        scan_root: Option<&Path>,
+    ) -> io::Result<ChecksumManifest> {
+        let folder = parent(source)?.to_path_buf();
+        let file = match scan_root {
+            Some(root) => crate::listing::open_regular_file(&checksum_path_in_root(source, root)?)?,
+            None => crate::listing::open_regular_file(source)?,
+        };
+        let reader = BufReader::new(file);
+        let mut entries = Vec::new();
+        let sfv = algorithm == Algorithm::Sfv
+            || source
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("sfv"));
         for line in reader.lines() {
             self.control.check()?;
             let line = line?;
-            let line = line.trim_start_matches('\u{feff}');
-            if line.trim().is_empty() || line.starts_with('#') || line.starts_with(';') {
+            let Some((digest, filename)) = checksum_entry(&line, sfv)? else {
                 continue;
-            }
-            let parsed = if algorithm == Algorithm::Sfv
-                || source
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("sfv"))
-            {
-                line.rsplit_once(char::is_whitespace)
-                    .map(|(filename, digest)| (digest, filename.trim_end()))
-            } else {
-                line.split_once("  ").or_else(|| line.split_once(" *"))
             };
-            let Some((digest, filename)) = parsed else {
-                return Err(io::Error::other("Invalid checksum manifest entry"));
+            entries.push(ChecksumEntry {
+                filename: filename.into(),
+                expected: digest.to_owned(),
+            });
+        }
+        if entries.is_empty() {
+            return Err(io::Error::other("The checksum manifest is empty"));
+        }
+        Ok(ChecksumManifest {
+            folder,
+            algorithm,
+            entries,
+        })
+    }
+
+    fn verify_entries(
+        &mut self,
+        manifest: ChecksumManifest,
+        scan_root: Option<&Path>,
+    ) -> io::Result<usize> {
+        let mut matched = 0;
+        for ChecksumEntry { filename, expected } in manifest.entries {
+            self.control.check()?;
+            let path = manifest.folder.join(filename);
+            let result = match scan_root {
+                Some(root) => checksum_path_in_root(&path, root)
+                    .and_then(|path| self.digest(&path, manifest.algorithm)),
+                None => self.digest(&path, manifest.algorithm),
             };
-            if digest.is_empty()
-                || filename.is_empty()
-                || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                return Err(io::Error::other("Invalid checksum manifest entry"));
-            }
-            checked += 1;
-            let path = folder.join(filename);
-            match self.digest(&path, algorithm) {
-                Ok(actual) if actual.eq_ignore_ascii_case(digest) => matched += 1,
+            match result {
+                Ok(actual) if actual.eq_ignore_ascii_case(&expected) => {
+                    matched += 1;
+                    if let Some(progress) = &mut self.progress.verification {
+                        progress.matched += 1;
+                    }
+                }
                 Ok(_) => self
                     .warnings
                     .push(format!("{}: checksum mismatch", crate::path_label(&path))),
@@ -2199,10 +2610,7 @@ impl Worker<'_> {
             }
             self.finish_item();
         }
-        if checked == 0 {
-            return Err(io::Error::other("The checksum manifest is empty"));
-        }
-        Ok(format!("Verified {matched} of {checked} files"))
+        Ok(matched)
     }
 
     fn benchmark(&mut self) -> io::Result<String> {

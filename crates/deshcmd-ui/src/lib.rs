@@ -117,6 +117,7 @@ enum Action {
     ShowQueue,
     ClipboardText(String),
     Eject(PathBuf),
+    VerifyManifests(Side, PathBuf),
     CheckForUpdates,
     Close,
 }
@@ -433,6 +434,10 @@ impl App {
             }
             Action::Eject(path) => {
                 self.dialog = Some(Dialog::eject(path));
+            }
+            Action::VerifyManifests(side, root) => {
+                self.cancel_dialog_read();
+                self.dialog = Some(Dialog::verify_manifests(side, root));
             }
             Action::CheckForUpdates => self.check_for_updates(ctx),
             Action::Close => {
@@ -787,14 +792,19 @@ impl App {
                     if response.clicked() {
                         actions.push(Action::Path(side, entry.path.clone()));
                     }
-                    if entry.ejectable {
-                        response.context_menu(|ui| {
+                    response.context_menu(|ui| {
+                        if ui.button("Verify checksum manifests…").clicked() {
+                            actions.push(Action::VerifyManifests(side, entry.path.clone()));
+                            ui.close();
+                        }
+                        if entry.ejectable {
+                            ui.separator();
                             if ui.button("Unmount").clicked() {
                                 actions.push(Action::Eject(entry.path.clone()));
                                 ui.close();
                             }
-                        });
-                    }
+                        }
+                    });
                 }
                 ui.add_space(10.);
                 if place(
@@ -932,6 +942,7 @@ impl App {
         if compact {
             frame.spacing_mut().item_spacing.y = 2.;
         }
+        let mut scroll_to_bottom = false;
         frame.horizontal(|ui| {
             ui.label(label("Operations", 15., TEXT).strong());
             ui.label(mono(
@@ -946,15 +957,24 @@ impl App {
                 if ui.small_button("Clear finished").clicked() {
                     actions.push(Action::Command(Command::ClearJobs));
                 }
+                scroll_to_bottom = ui
+                    .add_enabled(
+                        !self.engine.jobs.is_empty(),
+                        egui::Button::new("Scroll to bottom").small(),
+                    )
+                    .clicked();
             });
         });
-        if self.engine.jobs.is_empty() {
-            frame.label(label("No file operations yet.", 13., MUTED));
-            return;
-        }
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("operation-history")
             .auto_shrink([false, false])
-            .show(&mut frame, |ui| {
+            .stick_to_bottom(true)
+            .animated(!scroll_to_bottom)
+            .show_viewport(&mut frame, |ui, viewport| {
+                if self.engine.jobs.is_empty() {
+                    ui.label(label("No file operations yet.", 13., MUTED));
+                    return viewport.min.y;
+                }
                 ui.spacing_mut().item_spacing.y = 3.;
                 ui.spacing_mut().interact_size.y = 18.;
                 for job in &self.engine.jobs {
@@ -973,8 +993,13 @@ impl App {
                             } else {
                                 done
                             };
-                            ui.add(operation_progress(shown, total, 85.))
-                                .on_hover_text("Overall operation progress");
+                            ui.add(operation_progress(shown, total, 85.)).on_hover_text(
+                                if job.progress.verification.is_some() {
+                                    "Overall file verification progress"
+                                } else {
+                                    "Overall operation progress"
+                                },
+                            );
                         }
                         if let Some(start) = job.started {
                             let elapsed = job
@@ -984,6 +1009,7 @@ impl App {
                             ui.label(mono(clock(elapsed.as_secs()), 10., MUTED))
                                 .on_hover_text("Elapsed time");
                             if job.state == JobState::Running
+                                && job.progress.verification.is_none()
                                 && let Some((done, total)) = job.progress.overall()
                                 && done > 0
                             {
@@ -1009,7 +1035,12 @@ impl App {
                                 )
                                 .desired_width(45.),
                             )
-                            .on_hover_text(path_label(Path::new(&job.progress.current)));
+                            .on_hover_text(format!(
+                                "Current file\n{}\n{} of {}",
+                                path_label(Path::new(&job.progress.current)),
+                                metric(job.progress.file_bytes),
+                                metric(job.progress.file_total)
+                            ));
                         }
                         if !job.paths.items.is_empty()
                             || job.paths.destination.is_some()
@@ -1059,9 +1090,20 @@ impl App {
                             }
                         });
                     });
+                    if let Some(status) = verification_status(&job.progress, job.state) {
+                        ui.label(label(status, 12., SUB));
+                    }
                     queue_paths(ui, &job.paths);
                 }
+                if scroll_to_bottom {
+                    ui.scroll_to_cursor(Some(Align::Max));
+                }
+                viewport.min.y
             });
+        // egui updates the sticky offset after drawing the rows.
+        if (scroll.state.unclamped_offset().y - scroll.inner).abs() > 0.5 {
+            frame.request_repaint();
+        }
     }
 
     fn text_field_focused(&self, ctx: &egui::Context) -> bool {
@@ -1790,6 +1832,30 @@ fn operation_progress(done: u64, total: u64, width: f32) -> egui::ProgressBar {
     egui::ProgressBar::new(done as f32 / total as f32)
         .desired_width(width)
         .show_percentage()
+}
+
+fn verification_status(progress: &engine::Progress, state: JobState) -> Option<String> {
+    let verification = progress.verification.as_ref()?;
+    let Some(total) = progress.item_total else {
+        return (!state.finished()).then(|| {
+            if let Some((_, found)) = verification.manifests {
+                format!("Scanning for checksum manifests · {found} found")
+            } else {
+                "Reading checksum manifest…".into()
+            }
+        });
+    };
+
+    let checked = progress.items;
+    let matched = verification.matched;
+    let mut status = format!("{checked}/{total} files checked · {matched} verified");
+    if checked > matched {
+        status.push_str(&format!(" · {} failed", checked - matched));
+    }
+    if let Some((processed, found)) = verification.manifests {
+        status.push_str(&format!(" · {processed}/{found} manifests processed"));
+    }
+    Some(status)
 }
 
 impl eframe::App for App {

@@ -276,11 +276,86 @@ fn transfer_split_and_checksum_forms_queue_expected_work() {
         std::fs::read_to_string(&manifest).unwrap(),
         "e80b5017098950fc58aad83c8c14978e  original.txt\n"
     );
+    std::fs::write(&original, b"abc").unwrap();
+    hash.sidecar_conflict = ManifestConflict::Skip;
+    session.submit(&hash);
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        "e80b5017098950fc58aad83c8c14978e  original.txt\n"
+    );
+    hash.sidecar_conflict = ManifestConflict::Overwrite;
+    session.submit(&hash);
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        "900150983cd24fb0d6963f7d28e17f72  original.txt\n"
+    );
     session.focus(&manifest);
     let verify_manifest = session.dialog(Tool::Verify);
     assert!(verify_manifest.flags[0]);
     assert_eq!(verify_manifest.algorithm, Algorithm::Md5);
     session.submit(&verify_manifest);
+    let job = session.app.engine.jobs.last().unwrap();
+    assert_eq!(
+        crate::verification_status(&job.progress, job.state).as_deref(),
+        Some("1/1 files checked · 1 verified")
+    );
+}
+
+#[test]
+fn checksum_manifest_scan_uses_the_selected_folder_or_volume() {
+    let mut session = Session::new();
+    let manifest_folder = session.left.join("reports");
+    std::fs::create_dir(&manifest_folder).unwrap();
+    std::fs::write(manifest_folder.join("report.txt"), "abc").unwrap();
+    std::fs::write(
+        manifest_folder.join("checksums.md5"),
+        "900150983cd24fb0d6963f7d28e17f72  report.txt\n",
+    )
+    .unwrap();
+    std::fs::write(manifest_folder.join("broken.md5"), "invalid contents").unwrap();
+    session.app.engine.dispatch(Command::Refresh);
+    session.settle();
+    session.focus(&manifest_folder);
+    let mut dialog = session.dialog(Tool::VerifyManifests);
+    assert_eq!(
+        dialog.primary_path.as_deref(),
+        Some(manifest_folder.as_path())
+    );
+    assert!(dialog.secondary.is_empty());
+    dialog.secondary = "checksums*.md5".into();
+    session.submit(&dialog);
+    assert_eq!(
+        session.app.engine.jobs.last().unwrap().message,
+        "Verified 1 of 1 checksum manifests"
+    );
+    let job = session.app.engine.jobs.last().unwrap();
+    assert_eq!(
+        crate::verification_status(&job.progress, job.state).as_deref(),
+        Some("1/1 files checked · 1 verified · 1/1 manifests processed")
+    );
+
+    std::fs::write(manifest_folder.join("report.txt"), "changed").unwrap();
+    dialog.secondary.clear();
+    session.app.submit(&dialog, false, &session.ctx).unwrap();
+    session.settle();
+    let job = session.app.engine.jobs.last().unwrap();
+    assert_eq!(job.state, engine::JobState::Failed);
+    assert_eq!(
+        crate::verification_status(&job.progress, job.state).as_deref(),
+        Some("1/1 files checked · 0 verified · 1 failed · 2/2 manifests processed")
+    );
+    assert_eq!(job.warnings.len(), 2);
+
+    session.app.apply(
+        Action::VerifyManifests(Side::Left, session.right.clone()),
+        &session.ctx,
+    );
+    let dialog = session.app.dialog.take().unwrap();
+    assert_eq!(
+        dialog.primary_path.as_deref(),
+        Some(session.right.as_path())
+    );
+    assert_eq!(session.app.engine.tab(Side::Left).base(), session.left);
 }
 
 #[test]

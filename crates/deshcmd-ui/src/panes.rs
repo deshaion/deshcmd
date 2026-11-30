@@ -1606,7 +1606,14 @@ fn operation_status(
         rect.shrink2(vec2(10., 1.)),
         Layout::left_to_right(Align::Center),
     );
-    let summary = |job: &engine::Job| format!("{} · {}", job.title, job.state.label());
+    let summary = |job: &engine::Job| {
+        let mut summary = format!("{} · {}", job.title, job.state.label());
+        if let Some(status) = crate::verification_status(&job.progress, job.state) {
+            summary.push_str(" · ");
+            summary.push_str(&status);
+        }
+        summary
+    };
     let more = jobs.len().saturating_sub(2);
     let details = jobs
         .iter()

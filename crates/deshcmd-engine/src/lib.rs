@@ -32,8 +32,8 @@ pub use listing::{
     preview_cancellable,
 };
 pub use operations::{
-    Algorithm, Collision, Conflict, ConflictMetadata, JobPaths, ManifestMode, Operation, Progress,
-    TransferOptions,
+    Algorithm, Collision, Conflict, ConflictMetadata, JobPaths, ManifestConflict, ManifestMode,
+    Operation, Progress, TransferOptions, VerificationProgress,
 };
 use operations::{Control, Worker};
 pub use preview_cache::PreviewDiskCache;
@@ -890,6 +890,7 @@ enum Event {
     Done {
         id: u64,
         result: io::Result<String>,
+        progress: Progress,
         warnings: Vec<String>,
         renamed: Option<(PathBuf, PathBuf)>,
         effects: changes::Effects,
@@ -2226,6 +2227,7 @@ impl Engine {
             let _ = sender.send(Event::Done {
                 id,
                 result,
+                progress: worker.progress,
                 warnings: worker.warnings,
                 renamed,
                 effects,
@@ -2403,6 +2405,7 @@ impl Engine {
                 Event::Done {
                     id,
                     result,
+                    progress,
                     warnings,
                     renamed,
                     effects,
@@ -2419,6 +2422,7 @@ impl Engine {
                             created_focus = focus;
                         }
                         job.conflict = None;
+                        job.progress = progress;
                         job.finished_at = Some(Instant::now());
                         job.warnings = warnings;
                         match result {
