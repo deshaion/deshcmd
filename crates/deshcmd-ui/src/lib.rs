@@ -942,6 +942,7 @@ impl App {
         if compact {
             frame.spacing_mut().item_spacing.y = 2.;
         }
+        let mut scroll_to_bottom = false;
         frame.horizontal(|ui| {
             ui.label(label("Operations", 15., TEXT).strong());
             ui.label(mono(
@@ -956,15 +957,24 @@ impl App {
                 if ui.small_button("Clear finished").clicked() {
                     actions.push(Action::Command(Command::ClearJobs));
                 }
+                scroll_to_bottom = ui
+                    .add_enabled(
+                        !self.engine.jobs.is_empty(),
+                        egui::Button::new("Scroll to bottom").small(),
+                    )
+                    .clicked();
             });
         });
-        if self.engine.jobs.is_empty() {
-            frame.label(label("No file operations yet.", 13., MUTED));
-            return;
-        }
-        egui::ScrollArea::vertical()
+        let scroll = egui::ScrollArea::vertical()
+            .id_salt("operation-history")
             .auto_shrink([false, false])
-            .show(&mut frame, |ui| {
+            .stick_to_bottom(true)
+            .animated(!scroll_to_bottom)
+            .show_viewport(&mut frame, |ui, viewport| {
+                if self.engine.jobs.is_empty() {
+                    ui.label(label("No file operations yet.", 13., MUTED));
+                    return viewport.min.y;
+                }
                 ui.spacing_mut().item_spacing.y = 3.;
                 ui.spacing_mut().interact_size.y = 18.;
                 for job in &self.engine.jobs {
@@ -1071,7 +1081,15 @@ impl App {
                     });
                     queue_paths(ui, &job.paths);
                 }
+                if scroll_to_bottom {
+                    ui.scroll_to_cursor(Some(Align::Max));
+                }
+                viewport.min.y
             });
+        // egui updates the sticky offset after drawing the rows.
+        if (scroll.state.unclamped_offset().y - scroll.inner).abs() > 0.5 {
+            frame.request_repaint();
+        }
     }
 
     fn text_field_focused(&self, ctx: &egui::Context) -> bool {

@@ -986,6 +986,116 @@ pub(crate) fn frame_contains(shapes: &[egui::epaint::ClippedShape], expected: &s
 }
 
 #[test]
+fn queue_follows_latest_and_restores_manual_scroll_on_reopen() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let ctx = egui::Context::default();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &creation,
+        Box::new(TestDesktop::default()),
+        root.clone(),
+        [root.clone(), root],
+        true,
+    );
+    settle(&mut app);
+    let add_job = |app: &mut App, index| {
+        app.engine.dispatch(Command::QueueFor(
+            Side::Left,
+            engine::Operation::Benchmark,
+            true,
+        ));
+        app.engine.jobs.last_mut().unwrap().message = format!("queue item {index:02}");
+    };
+    for index in 0..18 {
+        add_job(&mut app, index);
+    }
+
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut App, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100., 700.))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let visible = |shapes: &[egui::epaint::ClippedShape], name: &str| {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == name => {
+                let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                shape
+                    .clip_rect
+                    .contains_rect(bounds)
+                    .then_some(bounds.center())
+            }
+            _ => None,
+        })
+    };
+    app.apply(Action::ShowQueue, &ctx);
+    draw(&mut app, vec![]);
+    let bottom = draw(&mut app, vec![]);
+    let latest = visible(&bottom, "queue item 17").expect("queue initially shows the latest job");
+    assert!(visible(&bottom, "queue item 00").is_none());
+
+    draw(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(latest),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., 192.),
+                source: egui::MouseWheelSource::Wheel,
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    for _ in 0..20 {
+        draw(&mut app, vec![]);
+    }
+    let scrolled = draw(&mut app, vec![]);
+    let (name, position) = (0..17)
+        .rev()
+        .find_map(|index| {
+            let name = format!("queue item {index:02}");
+            visible(&scrolled, &name).map(|position| (name, position))
+        })
+        .expect("an earlier job should be visible");
+    assert!(visible(&scrolled, "queue item 17").is_none());
+
+    app.interface.queue = false;
+    draw(&mut app, vec![]);
+    add_job(&mut app, 18);
+    app.apply(Action::ShowQueue, &ctx);
+    let reopened = draw(&mut app, vec![]);
+    assert_eq!(visible(&reopened, &name), Some(position));
+    assert!(visible(&reopened, "queue item 18").is_none());
+
+    let button = visible(&reopened, "Scroll to bottom").unwrap();
+    draw(&mut app, vec![egui::Event::PointerMoved(button)]);
+    draw(
+        &mut app,
+        [true, false]
+            .map(|pressed| egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec(),
+    );
+    assert!(visible(&draw(&mut app, vec![]), "queue item 18").is_some());
+    add_job(&mut app, 19);
+    draw(&mut app, vec![]);
+    assert!(visible(&draw(&mut app, vec![]), "queue item 19").is_some());
+}
+
+#[test]
 fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
