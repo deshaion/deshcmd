@@ -297,6 +297,46 @@ fn transfer_split_and_checksum_forms_queue_expected_work() {
 }
 
 #[test]
+fn checksum_manifest_scan_uses_the_selected_folder_or_volume() {
+    let mut session = Session::new();
+    let manifest_folder = session.left.join("reports");
+    std::fs::create_dir(&manifest_folder).unwrap();
+    std::fs::write(manifest_folder.join("report.txt"), "abc").unwrap();
+    std::fs::write(
+        manifest_folder.join("checksums.md5"),
+        "900150983cd24fb0d6963f7d28e17f72  report.txt\n",
+    )
+    .unwrap();
+    std::fs::write(manifest_folder.join("broken.md5"), "invalid contents").unwrap();
+    session.app.engine.dispatch(Command::Refresh);
+    session.settle();
+    session.focus(&manifest_folder);
+    let mut dialog = session.dialog(Tool::VerifyManifests);
+    assert_eq!(
+        dialog.primary_path.as_deref(),
+        Some(manifest_folder.as_path())
+    );
+    assert!(dialog.secondary.is_empty());
+    dialog.secondary = "checksums*.md5".into();
+    session.submit(&dialog);
+    assert_eq!(
+        session.app.engine.jobs.last().unwrap().message,
+        "Verified 1 of 1 checksum manifests"
+    );
+
+    session.app.apply(
+        Action::VerifyManifests(Side::Left, session.right.clone()),
+        &session.ctx,
+    );
+    let dialog = session.app.dialog.take().unwrap();
+    assert_eq!(
+        dialog.primary_path.as_deref(),
+        Some(session.right.as_path())
+    );
+    assert_eq!(session.app.engine.tab(Side::Left).base(), session.left);
+}
+
+#[test]
 fn criteria_bookmarks_attributes_and_wipe_dialogs_report_invalid_input() {
     let mut session = Session::new();
     let original = session.left.join("original.txt");

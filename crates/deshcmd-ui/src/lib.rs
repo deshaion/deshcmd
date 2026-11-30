@@ -117,6 +117,7 @@ enum Action {
     ShowQueue,
     ClipboardText(String),
     Eject(PathBuf),
+    VerifyManifests(Side, PathBuf),
     CheckForUpdates,
     Close,
 }
@@ -433,6 +434,10 @@ impl App {
             }
             Action::Eject(path) => {
                 self.dialog = Some(Dialog::eject(path));
+            }
+            Action::VerifyManifests(side, root) => {
+                self.cancel_dialog_read();
+                self.dialog = Some(Dialog::verify_manifests(side, root));
             }
             Action::CheckForUpdates => self.check_for_updates(ctx),
             Action::Close => {
@@ -787,14 +792,19 @@ impl App {
                     if response.clicked() {
                         actions.push(Action::Path(side, entry.path.clone()));
                     }
-                    if entry.ejectable {
-                        response.context_menu(|ui| {
+                    response.context_menu(|ui| {
+                        if ui.button("Verify checksum manifests…").clicked() {
+                            actions.push(Action::VerifyManifests(side, entry.path.clone()));
+                            ui.close();
+                        }
+                        if entry.ejectable {
+                            ui.separator();
                             if ui.button("Unmount").clicked() {
                                 actions.push(Action::Eject(entry.path.clone()));
                                 ui.close();
                             }
-                        });
-                    }
+                        }
+                    });
                 }
                 ui.add_space(10.);
                 if place(

@@ -304,6 +304,89 @@ fn all_checksum_algorithms_generate_verifiable_manifests() {
 }
 
 #[test]
+fn verify_manifests_finds_supported_formats_and_reports_failed_manifests() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(root.join("payload.txt"), b"abc").unwrap();
+    fs::write(nested.join("with spaces.txt"), b"abc").unwrap();
+    fs::write(
+        nested.join("CHECKSUMS-valid.MD5"),
+        "900150983cd24fb0d6963f7d28e17f72  ../payload.txt\n",
+    )
+    .unwrap();
+    fs::write(nested.join("other.sfv"), "with spaces.txt 352441c2\n").unwrap();
+    fs::write(nested.join("checksums-bad.md5"), "broken manifest\n").unwrap();
+    fs::write(nested.join("checksums.txt"), "ordinary text\n").unwrap();
+    fs::write(root.join("checksums-wrong.md5"), "1234  payload.txt\n").unwrap();
+    let verify = |pattern: &str| Operation::VerifyManifests {
+        root: root.to_path_buf(),
+        pattern: pattern.into(),
+    };
+
+    assert_eq!(
+        succeeded(verify("checksums-valid.md5;*.sfv")),
+        "Verified 2 of 2 checksum manifests"
+    );
+    let (result, warnings) = execute(verify(""));
+    assert_eq!(result.unwrap(), "Verified 2 of 4 checksum manifests");
+    assert_eq!(warnings.len(), 2);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("checksums-bad.md5"))
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("checksum mismatch"))
+    );
+    assert!(
+        execute(verify("*.blake3"))
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("No checksum manifests")
+    );
+    assert!(
+        execute(verify("["))
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid checksum filename pattern")
+    );
+}
+
+#[test]
+fn verify_manifests_reports_references_outside_the_selected_folder() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("selected");
+    fs::create_dir(&root).unwrap();
+    let outside = fixture.path().join("outside.txt");
+    fs::write(&outside, b"abc").unwrap();
+    let manifest = root.join("checksums.md5");
+    let digest = "900150983cd24fb0d6963f7d28e17f72";
+    fs::write(&manifest, format!("{digest}  ../outside.txt\n")).unwrap();
+    let operation = Operation::VerifyManifests {
+        root: root.clone(),
+        pattern: String::new(),
+    };
+    let (result, warnings) = execute(operation.clone());
+    assert_eq!(result.unwrap(), "Verified 0 of 1 checksum manifests");
+    assert!(warnings[0].contains("outside the selected folder"));
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+        fs::write(&manifest, format!("{digest}  link.txt\n")).unwrap();
+        let (result, warnings) = execute(operation);
+        assert_eq!(result.unwrap(), "Verified 0 of 1 checksum manifests");
+        assert!(warnings[0].contains("outside the selected folder"));
+    }
+}
+
+#[test]
 fn checksum_manifest_append_and_update_keep_other_entries() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

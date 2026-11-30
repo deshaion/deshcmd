@@ -281,6 +281,10 @@ pub enum Operation {
         expected: Option<String>,
         algorithm: Algorithm,
     },
+    VerifyManifests {
+        root: PathBuf,
+        pattern: String,
+    },
     Benchmark,
     ReplaceContent {
         files: Vec<crate::search::Replacement>,
@@ -318,6 +322,7 @@ impl Operation {
             Self::Combine { .. } => "Combine files",
             Self::Hash { .. } => "Calculate checksums",
             Self::Verify { .. } => "Verify checksums",
+            Self::VerifyManifests { .. } => "Verify checksum manifests",
             Self::Benchmark => "Hash benchmark",
             Self::ReplaceContent { .. } => "Replace text",
             Self::Export { .. } => "Export list",
@@ -342,9 +347,9 @@ impl Operation {
             Self::Mkdir(path) | Self::Create(path) | Self::Export { output: path, .. } => {
                 (&[], Some(path))
             }
-            Self::Comment { path, .. } | Self::Verify { source: path, .. } => {
-                (std::slice::from_ref(path), None)
-            }
+            Self::Comment { path, .. }
+            | Self::Verify { source: path, .. }
+            | Self::VerifyManifests { root: path, .. } => (std::slice::from_ref(path), None),
             Self::Delete { paths, .. }
             | Self::Wipe { paths, .. }
             | Self::Properties { paths, .. }
@@ -759,6 +764,9 @@ impl Worker<'_> {
                 expected,
                 algorithm,
             } => self.verify(&source, expected.as_deref(), algorithm)?,
+            Operation::VerifyManifests { root, pattern } => {
+                self.verify_manifests(&root, &pattern)?
+            }
             Operation::Benchmark => self.benchmark()?,
             Operation::ReplaceContent { files, options } => {
                 let replacement = crate::search::ReplaceContent::compile(&options)?;
@@ -943,6 +951,16 @@ fn checksum_entry(line: &str, sfv: bool) -> io::Result<Option<(&str, &str)>> {
         }
         _ => Err(io::Error::other("Invalid checksum manifest entry")),
     }
+}
+
+fn checksum_path_in_root(path: &Path, root: &Path) -> io::Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if !path.starts_with(root) {
+        return Err(io::Error::other(
+            "Path is outside the selected folder or volume",
+        ));
+    }
+    Ok(path)
 }
 
 fn set_properties(
@@ -2092,12 +2110,8 @@ impl Worker<'_> {
     }
 
     fn digest(&mut self, source: &Path, algorithm: Algorithm) -> io::Result<String> {
-        let mut file = File::open(source)?;
-        let meta = file.metadata()?;
-        if !meta.is_file() {
-            return Err(io::Error::other("Checksums require regular files"));
-        }
-        self.update(source, meta.len());
+        let mut file = crate::listing::open_regular_file(source)?;
+        self.update(source, file.metadata()?.len());
         let mut state = HashState::new(algorithm);
         let mut data = vec![0; 256 * 1024];
         loop {
@@ -2399,8 +2413,72 @@ impl Worker<'_> {
             }
             return Ok(format!("Verified {} · {digest}", name(source)));
         }
+        let (matched, checked) = self.verify_manifest(source, algorithm, None)?;
+        Ok(format!("Verified {matched} of {checked} files"))
+    }
+
+    fn verify_manifests(&mut self, root: &Path, pattern: &str) -> io::Result<String> {
+        let mask = crate::listing::compile_mask(pattern, false).map_err(|error| {
+            io::Error::other(format!("Invalid checksum filename pattern: {error}"))
+        })?;
+        let root = root.canonicalize()?;
+        if !root.is_dir() {
+            return Err(io::Error::other("Choose a folder or volume to scan"));
+        }
+        self.update(&root, 0);
+        let mut found = 0;
+        let mut verified = 0;
+        for entry in walkdir::WalkDir::new(&root).same_file_system(cfg!(any(unix, windows))) {
+            self.control.check()?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    self.warnings.push(error.to_string());
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file()
+                || mask
+                    .as_ref()
+                    .is_some_and(|mask| !mask.is_match(entry.file_name()))
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Some(algorithm) = Algorithm::from_path(path) else {
+                continue;
+            };
+            found += 1;
+            self.update(path, 0);
+            match self.verify_manifest(path, algorithm, Some(&root)) {
+                Ok((matched, checked)) => verified += usize::from(matched == checked),
+                Err(error) if self.control.cancelled() => return Err(error),
+                Err(error) => self
+                    .warnings
+                    .push(format!("{}: {error}", crate::path_label(path))),
+            }
+        }
+        self.control.check()?;
+        if found == 0 {
+            return Err(io::Error::other(
+                "No checksum manifests with supported extensions matched",
+            ));
+        }
+        Ok(format!("Verified {verified} of {found} checksum manifests"))
+    }
+
+    fn verify_manifest(
+        &mut self,
+        source: &Path,
+        algorithm: Algorithm,
+        scan_root: Option<&Path>,
+    ) -> io::Result<(usize, usize)> {
         let folder = parent(source)?;
-        let reader = BufReader::new(File::open(source)?);
+        let file = match scan_root {
+            Some(root) => crate::listing::open_regular_file(&checksum_path_in_root(source, root)?)?,
+            None => crate::listing::open_regular_file(source)?,
+        };
+        let reader = BufReader::new(file);
         let mut matched = 0;
         let mut checked = 0;
         let sfv = algorithm == Algorithm::Sfv
@@ -2415,7 +2493,12 @@ impl Worker<'_> {
             };
             checked += 1;
             let path = folder.join(filename);
-            match self.digest(&path, algorithm) {
+            let result = match scan_root {
+                Some(root) => checksum_path_in_root(&path, root)
+                    .and_then(|path| self.digest(&path, algorithm)),
+                None => self.digest(&path, algorithm),
+            };
+            match result {
                 Ok(actual) if actual.eq_ignore_ascii_case(digest) => matched += 1,
                 Ok(_) => self
                     .warnings
@@ -2430,7 +2513,7 @@ impl Worker<'_> {
         if checked == 0 {
             return Err(io::Error::other("The checksum manifest is empty"));
         }
-        Ok(format!("Verified {matched} of {checked} files"))
+        Ok((matched, checked))
     }
 
     fn benchmark(&mut self) -> io::Result<String> {

@@ -44,6 +44,7 @@ pub(crate) enum Tool {
     Combine,
     Hash,
     Verify,
+    VerifyManifests,
     Benchmark,
     CopyClipboard,
     CutClipboard,
@@ -95,6 +96,7 @@ enum Kind {
     Combine,
     Hash,
     Verify,
+    VerifyManifests,
     Criteria,
     Bookmark,
     Favorites,
@@ -243,6 +245,18 @@ impl Dialog {
             vec![path],
         );
         dialog.description = summarize(&dialog.paths);
+        dialog
+    }
+
+    pub(crate) fn verify_manifests(side: Side, root: PathBuf) -> Self {
+        let mut dialog = Self::new(
+            Kind::VerifyManifests,
+            Tool::VerifyManifests,
+            side,
+            "Verify checksum manifests",
+            Vec::new(),
+        );
+        dialog.set_primary_path(root);
         dialog
     }
 }
@@ -495,6 +509,7 @@ pub(crate) fn tools_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
         ("Combine files…", Tool::Combine),
         ("Calculate checksums…", Tool::Hash),
         ("Verify checksums…", Tool::Verify),
+        ("Verify checksum manifests…", Tool::VerifyManifests),
         ("Hash benchmark", Tool::Benchmark),
         ("Wipe files…", Tool::Wipe),
     ] {
@@ -1047,6 +1062,13 @@ impl App {
                 self.notice("Select one file or checksum manifest");
                 None
             }
+            Tool::VerifyManifests => {
+                let root = tab
+                    .single_operand()
+                    .filter(|entry| entry.is_dir())
+                    .map_or(base, |entry| entry.path.clone());
+                Some(Dialog::verify_manifests(side, root))
+            }
             Tool::Benchmark => {
                 self.apply(
                     Action::Command(Command::QueueFor(side, Operation::Benchmark, false)),
@@ -1430,6 +1452,7 @@ impl App {
                         Kind::Transfer if matches!(dialog.tool, Tool::Move) => "Move",
                         Kind::Transfer => "Copy",
                         Kind::Hash => "Calculate",
+                        Kind::VerifyManifests => "Verify",
                         Kind::Eject => "Unmount",
                         Kind::Bookmark => "Save",
                         _ if only_close => "Close",
@@ -1496,7 +1519,17 @@ impl App {
             Outcome::Close => self.cancel_dialog_read(),
             Outcome::Browse => {
                 let initial = self.engine.tab(dialog.side).base();
-                if let Some(path) = self.desktop.pick_directory(initial, "Choose destination") {
+                let (initial, title) = if dialog.kind == Kind::VerifyManifests {
+                    (
+                        dialog
+                            .primary_path_input(initial, &self.engine.home)
+                            .unwrap_or_else(|_| initial.to_path_buf()),
+                        "Choose folder or volume to scan",
+                    )
+                } else {
+                    (initial.to_path_buf(), "Choose destination")
+                };
+                if let Some(path) = self.desktop.pick_directory(&initial, title) {
                     dialog.set_primary_path(path);
                 }
                 self.dialog = Some(dialog);
@@ -2084,6 +2117,10 @@ impl App {
                     algorithm: *algorithm,
                 })
             }
+            Kind::VerifyManifests => queue(Operation::VerifyManifests {
+                root: path_input()?,
+                pattern: dialog.secondary.trim().to_owned(),
+            }),
             Kind::Criteria => {
                 let command = match tool {
                     Tool::Find => Command::Find(side, criteria.clone()),
@@ -2602,6 +2639,19 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
             if !flags[0] {
                 field(ui, "Expected checksum", primary, focus);
             }
+        }
+        Kind::VerifyManifests => {
+            field(ui, "Folder or volume", primary, &mut false);
+            if ui.small_button("Browse…").clicked() {
+                *outcome = Outcome::Browse;
+            }
+            ui.add_space(8.);
+            field(ui, "Manifest filename pattern (optional)", secondary, focus);
+            ui.label(label(
+                "Scans subfolders and detects the algorithm from the file extension. Leave blank for all supported extensions, or enter a pattern such as checksums*.blake3.",
+                12.,
+                SUB,
+            ));
         }
         Kind::Criteria => {
             field(

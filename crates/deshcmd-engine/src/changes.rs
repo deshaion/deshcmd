@@ -168,6 +168,7 @@ impl Effects {
             Operation::Archive(ArchiveOperation::Test { .. })
             | Operation::Statistics(_)
             | Operation::Verify { .. }
+            | Operation::VerifyManifests { .. }
             | Operation::Benchmark => {}
         }
         effects
