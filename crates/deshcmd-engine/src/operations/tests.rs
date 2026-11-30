@@ -253,6 +253,7 @@ fn all_checksum_algorithms_generate_verifiable_manifests() {
             output: output.clone(),
             algorithm,
             mode: ManifestMode::Single,
+            existing: ManifestConflict::Stop,
         };
         assert_eq!(succeeded(hash), "Wrote 1 checksum manifest(s) for 1 files");
         let manifest = fs::read_to_string(&output).unwrap();
@@ -303,6 +304,156 @@ fn all_checksum_algorithms_generate_verifiable_manifests() {
 }
 
 #[test]
+fn checksum_manifest_append_and_update_keep_other_entries() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let nested = root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let file = nested.join("file  name.txt");
+    let other = root.join("other.txt");
+    let manifest = nested.join("checksums.md5");
+    fs::write(&file, b"abc").unwrap();
+    fs::write(&other, b"def").unwrap();
+    let initial = "\u{feff}; comment\r\n0000 *./file  name.txt\r\n0000  unselected.txt";
+    fs::write(&manifest, initial).unwrap();
+    let hash = |existing| Operation::Hash {
+        paths: vec![root.to_path_buf()],
+        output: PathBuf::new(),
+        algorithm: Algorithm::Md5,
+        mode: ManifestMode::PerDirectory,
+        existing,
+    };
+
+    assert!(succeeded(hash(ManifestConflict::Append)).contains("Kept 1"));
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), initial);
+    assert_eq!(
+        fs::read_to_string(root.join("checksums.md5")).unwrap(),
+        "4ed9407630eb1000c0f6b63842defa7d  other.txt\n"
+    );
+
+    let new = nested.join("new.txt");
+    fs::write(&new, b"def").unwrap();
+    succeeded(hash(ManifestConflict::Append));
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        format!("{initial}\n4ed9407630eb1000c0f6b63842defa7d  new.txt\n")
+    );
+
+    succeeded(hash(ManifestConflict::Update));
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        "\u{feff}; comment\r\n0000  unselected.txt\n900150983cd24fb0d6963f7d28e17f72  file  name.txt\n4ed9407630eb1000c0f6b63842defa7d  new.txt\n"
+    );
+
+    fs::write(&manifest, "unexpected contents").unwrap();
+    assert!(execute(hash(ManifestConflict::Update)).0.is_err());
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        "unexpected contents"
+    );
+}
+
+#[test]
+fn checksum_manifest_updates_sfv_without_hashing_its_output() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let source = root.join("file with spaces.txt");
+    fs::write(source, b"abc").unwrap();
+    let single = root.join("list.sfv");
+    fs::write(&single, "; SFV\nfile with spaces.txt 00000000\n").unwrap();
+    succeeded(Operation::Hash {
+        paths: vec![root.to_path_buf()],
+        output: single.clone(),
+        algorithm: Algorithm::Sfv,
+        mode: ManifestMode::Single,
+        existing: ManifestConflict::Update,
+    });
+    assert_eq!(
+        fs::read_to_string(&single).unwrap(),
+        "; SFV\nfile with spaces.txt 352441c2\n"
+    );
+}
+
+#[test]
+fn per_file_checksum_policies_stop_skip_or_overwrite_existing_sidecars() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let sidecar = root.join("report.txt.md5");
+    let missing_sidecar = root.join("new.txt.md5");
+    fs::write(root.join("report.txt"), b"abc").unwrap();
+    fs::write(root.join("new.txt"), b"def").unwrap();
+    fs::write(&sidecar, "old sidecar contents").unwrap();
+    let hash = |existing| Operation::Hash {
+        paths: vec![root.to_path_buf()],
+        output: PathBuf::new(),
+        algorithm: Algorithm::Md5,
+        mode: ManifestMode::PerFile,
+        existing,
+    };
+
+    assert!(
+        execute(hash(ManifestConflict::Stop))
+            .0
+            .unwrap_err()
+            .to_string()
+            .contains("already exists")
+    );
+    assert!(!missing_sidecar.exists());
+    assert!(succeeded(hash(ManifestConflict::Skip)).contains("Kept 1 existing checksum file"));
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap(),
+        "old sidecar contents"
+    );
+    assert_eq!(
+        fs::read_to_string(&missing_sidecar).unwrap(),
+        "4ed9407630eb1000c0f6b63842defa7d  new.txt\n"
+    );
+
+    succeeded(hash(ManifestConflict::Overwrite));
+    assert_eq!(
+        fs::read_to_string(&sidecar).unwrap(),
+        "900150983cd24fb0d6963f7d28e17f72  report.txt\n"
+    );
+    assert!(!root.join("report.txt.md5.md5").exists());
+}
+
+#[test]
+fn checksum_manifest_update_keeps_an_edit_made_during_calculation() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("source.txt");
+    let output = fixture.path().join("checksums.md5");
+    fs::write(&source, b"abc").unwrap();
+    fs::write(&output, "0000  source.txt\n").unwrap();
+    let edited = "; external edit\n0000  source.txt\n";
+    let report = |progress: Progress| {
+        if progress.current == source.to_string_lossy() {
+            fs::write(&output, edited).unwrap();
+        }
+    };
+    let mut worker = Worker {
+        control: Arc::default(),
+        progress: Progress::default(),
+        report: &report,
+        conflict: &|_| panic!("Unexpected conflict"),
+        last_report: Instant::now() - Duration::from_secs(1),
+        warnings: Vec::new(),
+    };
+
+    let error = worker
+        .run(Operation::Hash {
+            paths: vec![source.clone()],
+            output: output.clone(),
+            algorithm: Algorithm::Md5,
+            mode: ManifestMode::Single,
+            existing: ManifestConflict::Update,
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("changed during calculation"));
+    assert_eq!(fs::read_to_string(output).unwrap(), edited);
+    assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 2);
+}
+
+#[test]
 fn checksum_manifest_modes_keep_paths_relative_and_surface_bad_entries() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -319,6 +470,7 @@ fn checksum_manifest_modes_keep_paths_relative_and_surface_bad_entries() {
         output: output.clone(),
         algorithm,
         mode,
+        existing: ManifestConflict::Stop,
     };
     let verify = |source, expected| Operation::Verify {
         source,
@@ -714,6 +866,7 @@ fn links_and_manifests_use_the_real_parent_when_written_through_a_symlink() {
         output: output.clone(),
         algorithm: Algorithm::Md5,
         mode: ManifestMode::Single,
+        existing: ManifestConflict::Stop,
     });
     assert_eq!(
         fs::read_to_string(&output).unwrap(),

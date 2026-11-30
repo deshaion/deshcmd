@@ -276,6 +276,19 @@ fn transfer_split_and_checksum_forms_queue_expected_work() {
         std::fs::read_to_string(&manifest).unwrap(),
         "e80b5017098950fc58aad83c8c14978e  original.txt\n"
     );
+    std::fs::write(&original, b"abc").unwrap();
+    hash.sidecar_conflict = ManifestConflict::Skip;
+    session.submit(&hash);
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        "e80b5017098950fc58aad83c8c14978e  original.txt\n"
+    );
+    hash.sidecar_conflict = ManifestConflict::Overwrite;
+    session.submit(&hash);
+    assert_eq!(
+        std::fs::read_to_string(&manifest).unwrap(),
+        "900150983cd24fb0d6963f7d28e17f72  original.txt\n"
+    );
     session.focus(&manifest);
     let verify_manifest = session.dialog(Tool::Verify);
     assert!(verify_manifest.flags[0]);
