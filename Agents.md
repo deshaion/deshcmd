@@ -1,79 +1,129 @@
-# Audio Markup desktop architecture
+# AGENTS.md
 
-Audio Markup is a native Rust desktop app. Keep platform integration in the launcher, presentation in the egui UI, and commands and application state in the headless engine. Use a single-window layout and add docking, CLI, automation, or custom GPU rendering when a feature needs them. [Current features](FEATURES.md)
+## General principles
 
-## Audio Markup workspace
+- Prefer simple, maintainable solutions over unnecessary abstractions.
+- Keep implementations focused on the requested task. Avoid unrelated refactoring.
+- Do not introduce functionality based on hypothetical future requirements.
+- Investigate existing implementations before introducing new ones.
+- Reuse existing functionality instead of duplicating logic.
+- Preserve existing behavior unless a change is explicitly requested.
+- Make significant architectural decisions explicit and document their trade-offs.
 
-```text
-Cargo.toml                      # Cargo workspace and shared dependency versions
-apps/audio-markup-desktop/      # main.rs, window options, native adapters
-crates/audio-markup-ui/         # App, UiState, theme, shortcuts, views
-crates/audio-markup-engine/     # session, model, commands, playback events, export plan
-```
+## Architecture
 
-- **Engine.** Own the active track, playback state and marker list. Give each marker a stable ID and store positions as `Duration`. Parse and format timestamps at the boundary. Expose a typed `Command` enum and `Session::execute` so toolbar buttons, shortcuts, and headless tests share validation and effects. Start with typed Rust values. Introduce serialized command IDs at an external API boundary if one is added.
-- **UI.** Own the selected marker ID, text being edited, focused control, dialogs, and visible status in `UiState`. Render from the engine's current state. Feed user actions back as commands such as `SetPlaying(true)`, `SeekToMarker(id)`, `CapturePosition(id)`, and `SetPosition(id, position)`. Keep a temporary position text buffer while a cell is being edited. Queue commands while laying out rows and dispatch after the table borrow ends.
-- **Desktop.** Construct the audio output, native file and directory dialogs, and FFmpeg adapter, then pass them into the app behind small interfaces. Use the playback backend's reported position as the clock. Keep decoding and export off the UI thread. Pass worker results back as events and ignore results from an earlier track after opening another one. Keep export tied to a snapshot of the track and markers selected when it starts.
+- Maintain a clear separation between UI, business logic, and platform-specific functionality.
+- Keep the engine independent of the UI framework and executable in a headless environment.
+- Keep business logic, command execution, and validation in the engine.
+- Keep presentation, layout, focus, dialogs, and other transient visual state in the UI.
+- Route keyboard shortcuts, toolbar buttons, menus, and other interaction mechanisms through shared commands.
+- Maintain a single source of truth for application state.
+- Keep platform-specific functionality isolated behind well-defined interfaces.
+- Avoid circular dependencies between components.
 
-For example, both a shortcut and a row action can emit `SeekToMarker(id)`. The session resolves the ID and validates the position, the playback adapter seeks, and a backend event updates the displayed playhead. The same flow can be tested with a fake playback adapter.
+## Dependencies
 
-## Build the UI in Rust
+- Keep external dependencies to a minimum.
+- Prefer the standard library whenever practical.
+- If functionality is small, straightforward, and easy to maintain, implement it internally.
+- Before introducing a dependency, evaluate its necessity, maintenance status, security, license, transitive dependencies, and platform compatibility.
+- Use established libraries for complex or security-critical functionality where appropriate.
 
-Use **egui** for widgets and layout, **eframe** to host the native app, and **wgpu** for window rendering. egui is immediate mode. In each pass you call the widgets you want to show, then use their `Response` values to detect input. Rust structs retain application data between passes. Keep `eframe` and `egui_extras` on matching upstream versions and use `eframe::egui` for UI types. The example uses the 0.37 lifecycle. [Workspace manifest](Cargo.toml) · [Upstream eframe 0.37 lifecycle](https://github.com/emilk/egui/blob/0.37.0/crates/eframe/src/epi.rs)
+## Testing
 
-Declare `eframe` in both the launcher and UI packages through `[workspace.dependencies]`, and keep `egui_extras` in the UI package.
+- Maintain high test coverage, especially for business logic and filesystem operations.
+- For every bug fix or review finding, first create a focused failing regression test that reproduces the issue.
+- Confirm that the test fails for the expected reason before implementing the fix.
+- Verify that the regression test passes after the fix and retain it permanently.
+- Every new feature must include appropriate tests.
+- Test edge cases, invalid inputs, cancellation, and failure scenarios.
+- Prefer deterministic, isolated, and headless tests.
+- Use temporary directories and controlled fixtures for filesystem tests.
+- Test UI behavior, keyboard navigation, focus management, and command routing where applicable.
+- Never remove or weaken existing tests simply to make a change pass.
 
-```toml
-[dependencies]
-eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard", "wayland", "x11"] }
-egui_extras = { version = "0.37", default-features = false }
-```
+## Filesystem safety
 
-This standalone example demonstrates the startup and draw callbacks. In Audio Markup, the launcher constructs native services and passes them to the UI crate. [Desktop launcher](apps/audio-markup-desktop/src/main.rs) · [UI lifecycle](crates/audio-markup-ui/src/lib.rs)
+- Data integrity takes priority over performance and convenience.
+- Never silently discard, overwrite, or corrupt user data.
+- Handle filesystem errors explicitly and report actionable information.
+- Account for files and directories being modified externally during operations.
+- Handle symbolic links, permissions, inaccessible files, naming conflicts, and filesystem-specific behavior correctly.
+- Ensure interrupted or cancelled operations leave the filesystem in a consistent and recoverable state.
+- Preserve source data until a move or replacement operation has completed successfully.
+- Use atomic filesystem operations where supported and appropriate.
+- Never report an operation as successful before it has actually completed.
 
-```rust
-use eframe::egui;
+## Performance
 
-fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([960.0, 600.0])
-            .with_min_inner_size([640.0, 400.0]),
-        ..Default::default()
-    };
-    eframe::run_native("Audio Markup", options, Box::new(|_cc| Ok(Box::new(App))))
-}
+- Responsiveness and resource efficiency are core project requirements.
+- Never block the UI thread with expensive filesystem operations, decoding, or computation.
+- Prefer lazy loading and incremental processing over eager loading.
+- Avoid unnecessary allocations, copying, filesystem queries, and repeated computation.
+- Use bounded queues, caches, and worker pools.
+- Support cancellation of expensive or obsolete background tasks.
+- Prevent stale asynchronous results from modifying the current application state.
+- Prioritize work relevant to the user's current interaction.
+- Avoid unnecessary UI repaints and background activity when the application is idle.
+- Consider performance on large directories, slow storage devices, and network filesystems.
+- Measure performance before introducing complex optimizations.
 
-struct App;
+## User interface and experience
 
-impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.heading("Audio Markup");
-        });
-    }
-}
-```
+- Prioritize keyboard-driven workflows without compromising mouse usability.
+- Maintain consistent behavior across panels, dialogs, menus, and views.
+- Make keyboard focus, selection, and the active panel visually distinguishable.
+- Respect the focused control when processing keyboard shortcuts.
+- Preserve focus, selection, and scroll position when updating views wherever appropriate.
+- Provide progress, cancellation, and meaningful feedback for long-running operations.
+- Prefer existing UI components, patterns, and styling over introducing new ones.
+- Keep the interface compact and functional.
+- Avoid unnecessary dialogs, notifications, animations, and interruptions.
+- Consider accessibility when implementing interactive controls.
 
-1. Install the shared theme in the `run_native` creation callback using `cc.egui_ctx`. Define fonts, spacing, selection colors, and error styling in a `theme` module. For window geometry and user preferences across restarts, enable eframe persistence when needed and keep those settings separate from marker data.
-2. Build a transport row with `ui.horizontal`, buttons, a position readout, and sliders. Use `egui_extras::TableBuilder` for the scrollable marker table with a fixed header. Scope cell widget IDs by marker ID and column so inserting or reordering rows preserves the intended focus. Use `TextEdit` for the cells and put export feedback in a status area. [egui table API](https://docs.rs/egui_extras/0.37.0/egui_extras/struct.TableBuilder.html)
-3. Read widget responses such as `.clicked()` and `.changed()` to issue commands. Route shortcuts through the same dispatcher and let a focused text editor consume its editing keys first. Give controls accessible names, expose keyboard focus, and convey selection and errors with text or another cue in addition to color.
-4. Drain playback and worker events in `App::logic`. Wake egui with `Context::request_repaint()` after publishing a result. Use `request_repaint_after` for the playhead while playback is active if the backend provides no position events. Draw the resulting state in `App::ui`. For a future waveform, cache decoded peaks, then allocate an interactive rectangle and draw the visible peaks with egui's painter.
+## Cross-platform compatibility
 
-## Workflow and verification
+- Maintain compatibility with all supported desktop platforms.
+- Do not assume Unix-specific or Windows-specific filesystem behavior.
+- Account for differences in path handling, case sensitivity, permissions, symbolic links, and filename restrictions.
+- Isolate platform-specific implementations.
+- Prefer native platform conventions where they do not compromise consistent application behavior.
+- Clearly document platform-specific limitations.
 
-For every bug fix or review finding, start by writing a focused unit test that reproduces the reported behavior. Run it against the existing implementation and confirm it fails for the expected reason. Then fix the issue, rerun the same test to confirm it passes, and run the relevant broader checks. Keep the test as regression coverage.
+## Rust conventions
 
-Exercise the full workflow when changing behavior. Open an audio file with the native dialog, play and seek, capture the playhead into a marker, edit its metadata, and export from the marker list. Verify seeking against an audio device on the target desktop. Include CUE import and export when changing timestamps or marker metadata. [Feature behavior](FEATURES.md) · [Build and integration checks](README.md)
+- Follow idiomatic Rust practices.
+- Prefer explicit error handling over panics.
+- Avoid `unwrap()` and `expect()` in production code unless their safety is guaranteed and documented.
+- Avoid unnecessary cloning and shared mutable state.
+- Avoid `unsafe` unless necessary and explicitly justified.
+- Do not suppress compiler or Clippy warnings without justification.
+- Use `cargo fmt` and `cargo clippy`.
 
-Make the export plan independently testable. Validate segment bounds and output names before starting FFmpeg. Pass an argument list directly to `std::process::Command`, capture failures per segment, and show progress from the worker. Exercise open, seek boundaries, marker edits, and export planning headlessly. Use an egui test harness for focus, shortcut routing, and table interactions, then smoke-test native dialogs, playback, and export with a known audio fixture on the target desktop. [Engine tests](crates/audio-markup-engine/tests/workflow.rs) · [UI tests](crates/audio-markup-ui/src/tests.rs) · [Desktop integration checks](apps/audio-markup-desktop/src/tests.rs)
+## Security
 
-Run these commands from the workspace root. Document the system packages required by the chosen audio, dialog, and window backends and how FFmpeg is provided for the target desktop.
+- Treat external files, metadata, archives, and plugin inputs as untrusted.
+- Validate inputs at trust boundaries.
+- Prevent directory traversal and unintended access outside operation targets.
+- Do not construct shell commands by concatenating untrusted strings.
+- Never log credentials or sensitive file contents.
+- Do not weaken security mechanisms to simplify implementation.
 
-```sh
-cargo run -p audio-markup-desktop
-cargo build --release -p audio-markup-desktop
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets
-cargo test --workspace
-```
+## Documentation
+
+- Keep documentation consistent with the implementation.
+- Document public interfaces and non-obvious design decisions.
+- Comments should explain why something is done rather than repeat what the code does.
+- Keep feature specifications and architecture documentation separate from AGENTS.md.
+- Update affected documentation when changing externally observable behavior.
+
+## Task completion
+
+Before considering a task complete:
+
+- Run relevant regression, unit, and integration tests.
+- Run formatting and linting checks.
+- Review changes for regressions, data integrity, performance, security, and unnecessary complexity.
+- Update affected documentation.
+- Report any checks that could not be executed.
+- Summarize significant changes, limitations, and unresolved issues.
