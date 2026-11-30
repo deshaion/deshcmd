@@ -17,6 +17,38 @@ pub(super) fn open_file(path: &Path) -> io::Result<()> {
     open::that_detached(path)
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn open_trash() -> Result<(), String> {
+    open::that_detached("trash:///").map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn open_trash() -> Result<(), String> {
+    let output = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "tell application id \"com.apple.finder\" to open trash",
+            "-e",
+            "tell application id \"com.apple.finder\" to activate",
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn open_trash() -> Result<(), String> {
+    std::process::Command::new("explorer.exe")
+        .arg("shell:RecycleBinFolder")
+        .spawn()
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(unix)]
 fn try_launch_program(path: &Path) -> io::Result<bool> {
     let metadata = fs::metadata(path)?;

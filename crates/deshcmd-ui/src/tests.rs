@@ -8,6 +8,7 @@ mod filter_panel;
 #[derive(Default)]
 pub(super) struct DesktopState {
     supports_updates: bool,
+    supports_trash: bool,
     pub(super) files: Vec<PathBuf>,
     pub(super) text: Option<String>,
     pub(super) file_clipboard_unavailable: bool,
@@ -29,6 +30,12 @@ impl Desktop for TestDesktop {
     }
     fn supports_updates(&self) -> bool {
         self.state.borrow().supports_updates
+    }
+    fn trash_opener(&self) -> Option<fn() -> Result<(), String>> {
+        self.state
+            .borrow()
+            .supports_trash
+            .then_some(|| Err("No system Trash handler".into()))
     }
     fn open(&mut self, path: &Path) -> Result<(), String> {
         self.opened
@@ -78,6 +85,80 @@ impl Desktop for TestDesktop {
     fn shortcut(&mut self, _: &Path, _: &Path) -> Result<(), String> {
         unreachable!()
     }
+}
+
+#[test]
+fn places_trash_invokes_the_system_handler_and_reports_failure() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let left = root.join("left");
+    let right = root.join("right");
+    std::fs::create_dir(&left).unwrap();
+    std::fs::create_dir(&right).unwrap();
+    let ctx = egui::Context::default();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let desktop = TestDesktop::default();
+    let state = desktop.state.clone();
+    let mut app = App::new(
+        &creation,
+        Box::new(desktop),
+        root,
+        [left.clone(), right.clone()],
+        true,
+    );
+    settle(&mut app);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut App, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900., 480.))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .find_map(|shape| match shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Trash" && text.pos.x < 158. => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+    };
+    assert!(draw(&mut app, vec![]).is_none());
+    state.borrow_mut().supports_trash = true;
+    let button = draw(&mut app, vec![]).expect("Trash in Places");
+    draw(&mut app, vec![egui::Event::PointerMoved(button)]);
+    for pressed in [true, false] {
+        draw(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+    assert!(app.trash_launch.is_some());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while app.trash_launch.is_some() {
+        app.poll_trash_launch();
+        assert!(Instant::now() < deadline, "Trash launch timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        app.interface
+            .notice
+            .as_ref()
+            .map(|(message, _)| message.as_str()),
+        Some("Could not open Trash: No system Trash handler")
+    );
+    assert_eq!(app.engine.tab(Side::Left).base(), left);
+    assert_eq!(app.engine.tab(Side::Right).base(), right);
 }
 
 #[test]

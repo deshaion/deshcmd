@@ -15,7 +15,6 @@ mod window;
 #[cfg(test)]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -97,6 +96,10 @@ pub trait Desktop {
     fn places_reader(&self) -> fn() -> Vec<Place> {
         Vec::new
     }
+    /// Returns the system Trash launcher, which the sidebar runs off the UI thread.
+    fn trash_opener(&self) -> Option<fn() -> Result<(), String>> {
+        None
+    }
     fn eject(&mut self, path: &Path) -> Result<(), String>;
     fn shortcut(&mut self, target: &Path, source: &Path) -> Result<(), String>;
 }
@@ -112,6 +115,7 @@ enum Action {
         moving: bool,
     },
     Path(Side, PathBuf),
+    OpenTrash,
     ToggleQuick(Side),
     CloseFilter(Side),
     ShowQueue,
@@ -166,6 +170,7 @@ pub struct App {
     places: std::sync::Arc<Vec<Place>>,
     read_places: fn() -> Vec<Place>,
     places_cache: probes::ReadCache<(), Vec<Place>>,
+    trash_launch: Option<mpsc::Receiver<Result<(), String>>>,
     spaces: probes::ReadCache<PathBuf, (u64, u64)>,
     tree_folders: probes::ReadCache<PathBuf, Vec<PathBuf>>,
     dialog_reads: engine::read_pool::ReadPool<(), DialogRead>,
@@ -255,6 +260,7 @@ impl App {
             find_files: find_files::FindFiles::new(context.storage),
             preferences: None,
             places_cache: probes::ReadCache::new(&context.egui_ctx, 1, Duration::from_secs(10), 1),
+            trash_launch: None,
             spaces: probes::ReadCache::new(&context.egui_ctx, 2, Duration::from_secs(10), 32),
             tree_folders: probes::ReadCache::new(&context.egui_ctx, 2, Duration::from_secs(5), 192),
             dialog_reads: engine::read_pool::ReadPool::new(
@@ -409,6 +415,7 @@ impl App {
                 new_tab: false,
                 background: false,
             }),
+            Action::OpenTrash => self.open_trash(ctx),
             Action::ShowQueue => self.interface.queue = true,
             Action::ToggleQuick(side) => {
                 self.interface.quick = if self.interface.quick == Some(side) {
@@ -451,6 +458,39 @@ impl App {
                 }
             }
         }
+    }
+
+    fn open_trash(&mut self, ctx: &egui::Context) {
+        if self.trash_launch.is_some() {
+            return;
+        }
+        let Some(open) = self.desktop.trash_opener() else {
+            return;
+        };
+        let (send, receive) = mpsc::channel();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new()
+            .name("deshcmd-open-trash".into())
+            .spawn(move || {
+                let _ = send.send(open());
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.trash_launch = Some(receive),
+            Err(error) => self.notice(format!("Could not open Trash: {error}")),
+        }
+    }
+
+    fn poll_trash_launch(&mut self) {
+        let Some(launch) = &self.trash_launch else {
+            return;
+        };
+        match launch.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => self.notice("Could not open Trash"),
+            Ok(Err(error)) => self.notice(format!("Could not open Trash: {error}")),
+            Ok(Ok(())) => {}
+        }
+        self.trash_launch = None;
     }
 
     fn persistent_inline_filters(&self) -> [bool; 2] {
@@ -727,6 +767,11 @@ impl App {
                     {
                         actions.push(Action::Path(side, entry.path.clone()));
                     }
+                }
+                if self.desktop.trash_opener().is_some()
+                    && place(ui, Icon::Trash, "Trash", "Open system Trash", false).clicked()
+                {
+                    actions.push(Action::OpenTrash);
                 }
                 ui.add_space(13.);
                 ui.horizontal(|ui| {
@@ -1870,6 +1915,7 @@ impl eframe::App for App {
         self.poll_startup_home();
         self.poll_update();
         self.record_notice();
+        self.poll_trash_launch();
         self.places_cache.poll();
         let read_places = self.read_places;
         if let Some(places) = self.places_cache.request((), move |()| Some(read_places())) {

@@ -195,6 +195,7 @@ jobs:
             <key>CFBundleShortVersionString</key><string>$bundle_version</string>
             <key>CFBundleVersion</key><string>$bundle_version</string>
             <key>NSHighResolutionCapable</key><true/>
+            <key>NSAppleEventsUsageDescription</key><string>DeshCmd uses Finder to open Trash from the Places sidebar.</string>
           </dict>
           </plist>
           EOF
