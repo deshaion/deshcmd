@@ -120,6 +120,10 @@ impl Desktop for NativeDesktop {
     fn places_reader(&self) -> fn() -> Vec<Place> {
         read_places
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn trash_opener(&self) -> Option<fn() -> Result<(), String>> {
+        Some(launch::open_trash)
+    }
     fn eject(&mut self, path: &Path) -> Result<(), String> {
         unmount(path)
     }
