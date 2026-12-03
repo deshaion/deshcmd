@@ -19,16 +19,7 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
     );
     crate::tests::settle(&mut app);
     app.open_settings(&ctx);
-    for page in [
-        Page::Interface,
-        Page::Panels,
-        Page::Navigation,
-        Page::Confirmations,
-        Page::Visibility,
-        Page::Sorting,
-        Page::Columns,
-    ] {
-        app.preferences.as_mut().unwrap().page = page;
+    let render_settings = |app: &mut App| {
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -40,7 +31,30 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
             |_| app.show_settings(&ctx),
         );
         output.textures_delta.clear();
-        assert!(!output.shapes.is_empty(), "{}", page.title());
+        output.shapes
+    };
+    render_settings(&mut app);
+    for page in [
+        Page::Interface,
+        Page::Panels,
+        Page::TextPreview,
+        Page::Navigation,
+        Page::Confirmations,
+        Page::Visibility,
+        Page::Sorting,
+        Page::Columns,
+    ] {
+        app.preferences.as_mut().unwrap().page = page;
+        let shapes = render_settings(&mut app);
+        assert!(!shapes.is_empty(), "{}", page.title());
+        if page == Page::Interface || page == Page::TextPreview {
+            assert!(crate::tests::frame_contains(&shapes, "Quick View"));
+            assert!(crate::tests::frame_contains(&shapes, "Text Preview"));
+            assert_eq!(
+                crate::tests::frame_contains(&shapes, "Font size"),
+                page == Page::TextPreview,
+            );
+        }
         assert!(
             app.preferences
                 .as_ref()
@@ -67,6 +81,10 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
     draft.show_bottom_bar = false;
     draft.alternate_columns = [true, false];
     draft.ui_font = UiFont::DejaVuSansMono;
+    draft.text_preview_style = TextPreviewStyle {
+        font: UiFont::UbuntuLight,
+        size: 20,
+    };
     draft.zoom = 115;
     app.save_settings(&draft, &ctx).unwrap();
     crate::tests::settle(&mut app);
@@ -77,6 +95,7 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
     assert!(!app.interface.show_bottom_bar);
     assert_eq!(app.interface.alternate_columns, [true, false]);
     assert!(app.interface.ui_font == UiFont::DejaVuSansMono);
+    assert_eq!(app.interface.text_preview_style, draft.text_preview_style);
     assert_eq!(
         app.engine
             .tab(Side::Left)
