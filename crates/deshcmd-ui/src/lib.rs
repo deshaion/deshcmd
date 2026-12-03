@@ -140,6 +140,7 @@ struct Interface {
     show_places: bool,
     show_bottom_bar: bool,
     ui_font: UiFont,
+    text_preview_style: text_preview::TextPreviewStyle,
     alternate_columns: [bool; 2],
     quick: Option<Side>,
     clipboard: Option<FileClipboard>,
@@ -245,6 +246,10 @@ impl App {
                 tree,
                 alternate_columns,
                 ui_font,
+                text_preview_style: context
+                    .storage
+                    .and_then(|storage| eframe::get_value(storage, "text_preview_style"))
+                    .unwrap_or_default(),
                 panes,
                 show_places: context
                     .storage
@@ -1155,11 +1160,21 @@ impl App {
         ctx.memory(|memory| {
             Side::ALL.into_iter().any(|side| {
                 memory.has_focus(panes::filter_id(side)) || memory.has_focus(panes::path_id(side))
-            })
+            }) || self
+                .preview_text_id()
+                .is_some_and(|id| memory.has_focus(id))
         })
     }
 
+    fn preview_text_id(&self) -> Option<Id> {
+        let side = self.interface.quick?.other();
+        self.interface.panes[side.index()].preview_text_id
+    }
+
     fn clipboard_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let preview_focused = self
+            .preview_text_id()
+            .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)));
         let (copy, cut, paste) = ctx.input_mut(|input| {
             let copy_paths = input.events.iter().any(|event| {
                 matches!(
@@ -1170,13 +1185,13 @@ impl App {
                 )
             });
             (
-                input
-                    .consume_key(egui::Modifiers::COMMAND, Key::C)
-                    .then_some(if copy_paths {
-                        Tool::CopyPaths
-                    } else {
-                        Tool::CopyClipboard
-                    }),
+                (input.consume_key(egui::Modifiers::COMMAND, Key::C)
+                    || preview_focused && input.consume_key(egui::Modifiers::CTRL, Key::C))
+                .then_some(if copy_paths {
+                    Tool::CopyPaths
+                } else {
+                    Tool::CopyClipboard
+                }),
                 input.consume_key(egui::Modifiers::COMMAND, Key::X),
                 input.consume_key(egui::Modifiers::COMMAND, Key::V),
             )
@@ -1774,7 +1789,12 @@ impl App {
                 reveal_cursor: self.interface.focus_scroll == Some(side) || cursor_restored,
                 history_preview: self.engine.history_preview(side),
                 pending_jobs: &pending_jobs,
-                preview: quick.map(|source| (source, self.engine.tab(source).current())),
+                preview: quick.map(|source| {
+                    (
+                        self.engine.tab(source).current(),
+                        self.interface.text_preview_style,
+                    )
+                }),
             };
             self.interface.panes[side.index()].show(
                 ui,
@@ -2034,6 +2054,11 @@ impl eframe::App for App {
         eframe::set_value(storage, "show_places", &self.interface.show_places);
         eframe::set_value(storage, "show_bottom_bar", &self.interface.show_bottom_bar);
         eframe::set_value(storage, "ui_font", &self.interface.ui_font);
+        eframe::set_value(
+            storage,
+            "text_preview_style",
+            &self.interface.text_preview_style,
+        );
         eframe::set_value(
             storage,
             "panel_display",

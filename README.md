@@ -77,6 +77,7 @@ Update signing authenticates files to DeshCmd. macOS Gatekeeper and Windows Smar
 
 - Independent panels with tabs, tab pins and locks, named workspaces, bookmarks, breadcrumbs, history, a folder tree, and mounted volumes. The panel divider is draggable. Layout can be side by side or stacked.
 - Details, compact, gallery, and recursive flat views. Quick View shows common images and UTF-8 text. Quick Search jumps to matching names, while the filter narrows the visible list.
+- Set the Quick View text font and size under **Settings → Quick View → Text Preview**. Right-click the preview to select all or copy highlighted text, or press **Ctrl+C** (**⌘C** on macOS) to copy. For large files, Select All covers the visible text.
 - Keyboard and mouse marking, mask and attribute matching, reusable selections, clipboard actions, and import/export of path lists and displayed details.
 - Background copy and move with conflict choices, symlink options, masks, and copy verification. Create, rename, trash, delete, link, or change file attributes, and inspect logs and progress from **Queue**.
 - Split and join files, generate and verify checksum manifests, compare a file with a pasted digest, and benchmark supported hash algorithms.

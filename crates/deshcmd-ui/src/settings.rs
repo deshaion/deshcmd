@@ -1,6 +1,7 @@
 use deshcmd_engine::{Column, Command, Settings, Side};
 use eframe::egui::{self, Align, Id, Layout, Ui, gui_zoom::kb_shortcuts, vec2};
 
+use crate::text_preview::{FONT_SIZE_RANGE, TextPreviewStyle};
 use crate::{App, theme::*};
 
 const MIN_ZOOM: u32 = 75;
@@ -42,6 +43,7 @@ pub(crate) fn zoom_shortcuts(ctx: &egui::Context) {
 enum Page {
     Interface,
     Panels,
+    TextPreview,
     Navigation,
     Confirmations,
     Visibility,
@@ -54,6 +56,7 @@ impl Page {
         match self {
             Self::Interface => "Interface",
             Self::Panels => "Panels",
+            Self::TextPreview => "Text Preview",
             Self::Navigation => "Navigation",
             Self::Confirmations => "Confirmations",
             Self::Visibility => "Visibility",
@@ -70,6 +73,7 @@ pub(crate) struct Preferences {
     show_places: bool,
     show_bottom_bar: bool,
     ui_font: UiFont,
+    text_preview_style: TextPreviewStyle,
     alternate_columns: [bool; 2],
     zoom: u32,
     page: Page,
@@ -82,6 +86,7 @@ impl Preferences {
         ui.spacing_mut().interact_size.y = 21.;
         for (group, pages) in [
             ("Appearance", &[Page::Interface, Page::Panels][..]),
+            ("Quick View", &[Page::TextPreview][..]),
             ("Workspace", &[Page::Navigation][..]),
             ("File operations", &[Page::Confirmations][..]),
             (
@@ -125,13 +130,23 @@ impl Preferences {
                 });
                 ui.label("Interface font");
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.ui_font, UiFont::UbuntuLight, "Ubuntu Light");
-                    ui.selectable_value(
-                        &mut self.ui_font,
-                        UiFont::DejaVuSansMono,
-                        "DejaVu Sans Mono",
-                    );
+                    for font in [UiFont::UbuntuLight, UiFont::DejaVuSansMono] {
+                        ui.selectable_value(&mut self.ui_font, font, font.name());
+                    }
                 });
+            }
+            Page::TextPreview => {
+                ui.label("Font");
+                ui.horizontal_wrapped(|ui| {
+                    for font in [UiFont::DejaVuSansMono, UiFont::UbuntuLight] {
+                        ui.selectable_value(&mut self.text_preview_style.font, font, font.name());
+                    }
+                });
+                ui.label("Font size");
+                ui.add(
+                    egui::Slider::new(&mut self.text_preview_style.size, FONT_SIZE_RANGE)
+                        .suffix(" pt"),
+                );
             }
             Page::Panels => {
                 ui.label("Panel orientation");
@@ -259,6 +274,7 @@ impl App {
             show_places: self.interface.show_places,
             show_bottom_bar: self.interface.show_bottom_bar,
             ui_font: self.interface.ui_font,
+            text_preview_style: self.interface.text_preview_style,
             alternate_columns: self.interface.alternate_columns,
             zoom: zoom_percent(ctx.zoom_factor()),
             page: Page::Interface,
@@ -382,6 +398,7 @@ impl App {
         self.interface.show_places = preferences.show_places;
         self.interface.show_bottom_bar = preferences.show_bottom_bar;
         self.interface.alternate_columns = preferences.alternate_columns;
+        self.interface.text_preview_style = preferences.text_preview_style;
         ctx.set_zoom_factor(zoom_factor(preferences.zoom));
         if self.interface.ui_font != preferences.ui_font {
             self.interface.ui_font = preferences.ui_font;

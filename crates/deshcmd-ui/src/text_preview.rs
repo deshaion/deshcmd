@@ -4,11 +4,109 @@ use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
 
 use deshcmd_engine::{Entry, TextPreviewReader, TextPreviewWindow, read_pool::Cancellation};
-use eframe::egui::{self, FontId, Rect, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Color32, FontId, Id, Rect, Sense, TextEdit, Ui, pos2, vec2};
 
 use crate::{child, loading::spinner_ready, theme::*};
 
-const FONT_SIZE: f32 = 12.;
+pub(crate) const FONT_SIZE_RANGE: std::ops::RangeInclusive<u32> = 8..=32;
+pub(crate) const SELECTION_BG: Color32 = Color32::from_rgb(49, 75, 112);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct TextPreviewStyle {
+    pub font: UiFont,
+    pub size: u32,
+}
+
+impl Default for TextPreviewStyle {
+    fn default() -> Self {
+        Self {
+            font: UiFont::DejaVuSansMono,
+            size: 12,
+        }
+    }
+}
+
+impl TextPreviewStyle {
+    pub fn font_id(self) -> FontId {
+        let size = self
+            .size
+            .clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
+        self.font.font_id(size as f32)
+    }
+}
+
+pub(crate) fn show_text(
+    ui: &mut Ui,
+    id: Id,
+    mut text: &str,
+    font: FontId,
+    visible_only: bool,
+) -> Id {
+    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
+        let mut job =
+            egui::text::LayoutJob::simple(text.as_str().into(), font.clone(), TEXT, f32::INFINITY);
+        job.keep_trailing_whitespace = true;
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let previous_selection =
+        TextEdit::load_state(ui.ctx(), id).and_then(|state| state.cursor.char_range());
+    ui.visuals_mut().selection.bg_fill = SELECTION_BG;
+    ui.visuals_mut().selection.stroke.color = TEXT;
+    let mut output = TextEdit::multiline(&mut text)
+        .id(id)
+        .font(font.clone())
+        .layouter(&mut layouter)
+        .frame(egui::Frame::NONE)
+        .margin(0)
+        .desired_rows(1)
+        .desired_width(f32::INFINITY)
+        .return_key(None)
+        .show(ui);
+    let response = output.response;
+    // TextEdit collapses the selection on a secondary press or when the menu takes focus.
+    let secondary_press = response.contains_pointer()
+        && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary));
+    if (secondary_press || response.context_menu_opened())
+        && previous_selection != output.state.cursor.char_range()
+    {
+        output.state.cursor.set_char_range(previous_selection);
+        output.state.clone().store(ui.ctx(), id);
+    }
+    if response.secondary_clicked() {
+        response.request_focus();
+    }
+    response.context_menu(|ui| {
+        let selection = output
+            .state
+            .cursor
+            .range(&output.galley)
+            .filter(|range| !range.is_empty());
+        let copy = ui.add_enabled(selection.is_some(), egui::Button::new("Copy to Clipboard"));
+        if copy.clicked()
+            && let Some(range) = selection
+        {
+            ui.ctx().copy_text(range.slice_str(text).to_owned());
+            response.request_focus();
+            ui.close();
+        }
+        let select_all = if visible_only {
+            "Select All Visible Text"
+        } else {
+            "Select All"
+        };
+        if ui.button(select_all).clicked() {
+            output
+                .state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
+            output.state.store(ui.ctx(), id);
+            response.request_focus();
+            ui.close();
+        }
+    });
+    id
+}
 
 pub(crate) struct LargeTextView {
     path: PathBuf,
@@ -22,6 +120,7 @@ pub(crate) struct LargeTextView {
     requested: Option<u64>,
     failed: bool,
     window: Option<TextPreviewWindow>,
+    displayed_rows: Option<(u64, u64)>,
     offset: u64,
     wheel_remainder: f32,
     thumb_grab: f32,
@@ -79,6 +178,7 @@ impl LargeTextView {
             requested: None,
             failed: false,
             window: None,
+            displayed_rows: None,
             offset: 0,
             wheel_remainder: 0.,
             thumb_grab: 0.,
@@ -101,7 +201,7 @@ impl LargeTextView {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
+    pub fn show(&mut self, ui: &mut Ui, font: FontId) -> Option<Id> {
         if self.loading_since.is_some() {
             match self.results.try_recv() {
                 Ok(Ok(window)) => {
@@ -114,16 +214,16 @@ impl LargeTextView {
         }
         if self.failed {
             ui.label(label("Could not read the file in Quick View.", 13., SUB));
-            return;
+            return None;
         }
 
         let rect = ui.available_rect_before_wrap();
         if rect.width() <= 14. || rect.height() <= 0. {
-            return;
+            return None;
         }
         let bar = Rect::from_min_max(pos2(rect.right() - 10., rect.top()), rect.max);
         let viewport = Rect::from_min_max(rect.min, pos2(bar.left() - 4., rect.bottom()));
-        let row_height = ui.fonts_mut(|fonts| fonts.row_height(&FontId::monospace(FONT_SIZE)));
+        let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
         let visible = ((viewport.height() - 12.) / row_height).floor().max(1.) as usize;
         let offset = self.offset;
         // Keep the document position in bytes. egui only lays out a screenful,
@@ -173,27 +273,31 @@ impl LargeTextView {
         );
         if let (Some(window), Some(top)) = (&self.window, top) {
             let bottom = (top + visible).min(window.rows.len());
+            let id = contents.scope_id().with((&self.path, "text"));
+            let displayed_rows = Some((window.rows[top].0, window.rows[bottom - 1].0));
+            if self.displayed_rows != displayed_rows {
+                TextEdit::store_state(ui.ctx(), id, Default::default());
+                self.displayed_rows = displayed_rows;
+            }
             let text = window.rows[top..bottom]
                 .iter()
                 .map(|(_, text)| text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            egui::ScrollArea::horizontal()
-                .id_salt(&self.path)
-                .auto_shrink([false, false])
-                .show(&mut contents, |ui| {
-                    ui.add(
-                        egui::Label::new(mono(text, FONT_SIZE, TEXT))
-                            .extend()
-                            .selectable(true),
-                    );
-                });
+            return Some(
+                egui::ScrollArea::horizontal()
+                    .id_salt(&self.path)
+                    .auto_shrink([false, false])
+                    .show(&mut contents, |ui| show_text(ui, id, &text, font, true))
+                    .inner,
+            );
         } else if self
             .loading_since
             .is_some_and(|started| spinner_ready(ui.ctx(), started))
         {
             contents.spinner();
         }
+        None
     }
 
     fn scrollbar(&mut self, ui: &mut Ui, bar: Rect, at_end: bool) -> Option<u64> {
