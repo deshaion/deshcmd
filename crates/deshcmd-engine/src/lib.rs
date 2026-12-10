@@ -192,6 +192,7 @@ pub struct Tab {
     selected_bytes: u128,
     cursor: Option<PathBuf>,
     cursor_position: Option<usize>,
+    recent_cursors: Vec<(Location, PathBuf)>,
     pending_cursor: Option<PathBuf>,
     pending_reveal: Option<(PathBuf, bool)>,
     cursor_restored: bool,
@@ -242,6 +243,7 @@ impl Tab {
             selected_bytes: 0,
             cursor: None,
             cursor_position: None,
+            recent_cursors: Vec::new(),
             pending_cursor: None,
             pending_reveal: None,
             cursor_restored: false,
@@ -651,8 +653,9 @@ impl Tab {
         if neighbor_restored || (pending_cursor.is_some() && pending_cursor == self.cursor) {
             self.anchor.clone_from(&self.cursor);
             self.anchor_position = self.cursor_position;
-            self.cursor_restored = true;
         }
+        self.cursor_restored |=
+            (neighbor_restored || pending_cursor.is_some()) && self.cursor_position.is_some();
         self.preparing = None;
         self.installed_view = Some(key);
         self.loading = self.scanning || self.provisional();

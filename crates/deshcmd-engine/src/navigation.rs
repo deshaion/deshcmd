@@ -559,6 +559,20 @@ impl Engine {
                 self.settings.active = side;
             }
             let tab = self.tab_mut(side);
+            if changed
+                && let Some(path) = tab
+                    .pending_cursor
+                    .as_ref()
+                    .or_else(|| tab.current().map(|entry| &entry.path))
+            {
+                let position = (tab.location().clone(), path.clone());
+                tab.recent_cursors
+                    .retain(|(location, _)| location != &position.0);
+                if tab.recent_cursors.len() == 128 {
+                    tab.recent_cursors.remove(0);
+                }
+                tab.recent_cursors.push(position);
+            }
             if let Some(index) = history {
                 tab.history_index = index;
             }
@@ -567,6 +581,12 @@ impl Engine {
         };
         tab.pending_reveal = reveal;
         if !intent.background || opens_tab {
+            let parent_focus = parent_focus.or_else(|| {
+                tab.recent_cursors
+                    .iter()
+                    .find(|(location, _)| changed && location == tab.location())
+                    .map(|(_, path)| path.clone())
+            });
             if let Some((path, position)) = parent_focus
                 .as_ref()
                 .and_then(|path| tab.visible_position(path).map(|position| (path, position)))
