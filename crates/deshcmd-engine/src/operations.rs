@@ -6,6 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use sha2::digest::DynDigest;
 use tempfile::NamedTempFile;
 
+const MIB: usize = 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Collision {
     #[default]
@@ -790,7 +792,7 @@ impl Worker<'_> {
             Operation::VerifyManifests { root, pattern } => {
                 self.verify_manifests(&root, &pattern)?
             }
-            Operation::Benchmark => self.benchmark()?,
+            Operation::Benchmark => self.benchmark(&vec![42; MIB], 32)?,
             Operation::ReplaceContent { files, options } => {
                 let replacement = crate::search::ReplaceContent::compile(&options)?;
                 self.progress.item_total = Some(files.len());
@@ -2613,8 +2615,8 @@ impl Worker<'_> {
         Ok(matched)
     }
 
-    fn benchmark(&mut self) -> io::Result<String> {
-        let data = vec![42; 1024 * 1024];
+    fn benchmark(&mut self, data: &[u8], rounds: u32) -> io::Result<String> {
+        let mebibytes = data.len() as f64 * f64::from(rounds) / MIB as f64;
         let mut results = Vec::new();
         for algorithm in Algorithm::ALL
             .into_iter()
@@ -2622,16 +2624,16 @@ impl Worker<'_> {
         {
             let start = std::time::Instant::now();
             let mut hash = HashState::new(algorithm);
-            for _ in 0..32 {
+            for _ in 0..rounds {
                 self.control.check()?;
-                hash.update(&data);
+                hash.update(data);
                 self.add_bytes(data.len());
             }
             std::hint::black_box(hash.finish());
             results.push(format!(
                 "{}  {:.0} MiB/s",
                 algorithm.label(),
-                32.0 / start.elapsed().as_secs_f64()
+                mebibytes / start.elapsed().as_secs_f64().max(1e-9)
             ));
             self.finish_item();
         }

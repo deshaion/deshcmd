@@ -52,15 +52,19 @@ fn rename_existing_restores_the_previous_item_if_publication_fails() {
     assert!(!backup.exists());
 }
 
-fn execute(operation: Operation) -> (io::Result<String>, Vec<String>) {
-    let mut worker = Worker {
+fn worker() -> Worker<'static> {
+    Worker {
         control: Arc::default(),
         progress: Progress::default(),
         report: &|_| {},
         conflict: &|conflict| panic!("Unexpected conflict: {conflict:?}"),
         last_report: Instant::now(),
         warnings: Vec::new(),
-    };
+    }
+}
+
+fn execute(operation: Operation) -> (io::Result<String>, Vec<String>) {
+    let mut worker = worker();
     let result = worker.run(operation);
     (result, worker.warnings)
 }
@@ -1280,9 +1284,10 @@ fn trash_moves_the_file_into_an_isolated_desktop_trash() {
 }
 
 #[test]
-#[ignore = "runs the full checksum throughput workload"]
 fn checksum_benchmark_reports_each_algorithm_that_can_be_benchmarked() {
-    let message = succeeded(Operation::Benchmark);
+    let data = [42; 4096];
+    let mut worker = worker();
+    let message = worker.benchmark(&data, 2).unwrap();
     let mut lines = message.lines();
     for algorithm in Algorithm::ALL
         .into_iter()
@@ -1291,11 +1296,16 @@ fn checksum_benchmark_reports_each_algorithm_that_can_be_benchmarked() {
         let (name, rate) = lines.next().unwrap().split_once("  ").unwrap();
         assert_eq!(name, algorithm.label());
         assert!(
-            rate.strip_suffix(" MiB/s").unwrap().parse::<u64>().unwrap() > 0,
+            rate.strip_suffix(" MiB/s").unwrap().parse::<u64>().is_ok(),
             "{rate}"
         );
     }
     assert!(lines.next().is_none());
+    assert_eq!(worker.progress.items, Algorithm::ALL.len() - 1);
+    assert_eq!(
+        worker.progress.bytes,
+        (data.len() * 2 * worker.progress.items) as u64
+    );
 }
 
 #[test]
