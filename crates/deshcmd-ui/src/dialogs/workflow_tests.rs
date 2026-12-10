@@ -81,6 +81,62 @@ impl Session {
         assert!(error.contains(expected), "{error}");
         assert_eq!(self.app.engine.jobs.len(), jobs);
     }
+
+    fn dialog_frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.app.poll_dialog_reads(&self.ctx);
+        let mut output = self.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100., 740.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |_| self.app.dialogs(&self.ctx),
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    fn find_dialog_text(&mut self, name: &str) -> egui::Pos2 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(position) = self
+                .dialog_frame(Vec::new())
+                .shapes
+                .iter()
+                .find_map(|item| {
+                    let egui::Shape::Text(text) = &item.shape else {
+                        return None;
+                    };
+                    (text.galley.text() == name)
+                        .then(|| text.pos + text.galley.rect.center().to_vec2())
+                })
+            {
+                return position;
+            }
+            assert!(std::time::Instant::now() < deadline, "Missing text: {name}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn click_dialog_text(&mut self, name: &str) {
+        self.find_dialog_text(name);
+        // The modal may recenter one frame after its content changes height.
+        self.dialog_frame(Vec::new());
+        let pos = self.find_dialog_text(name);
+        self.dialog_frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.dialog_frame(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+    }
 }
 
 #[test]
@@ -181,8 +237,36 @@ fn create_rename_link_and_comment_dialogs_validate_and_apply() {
     comment.primary = "Important fixture".into();
     session.submit(&comment);
     session.focus(&renamed);
-    let inspect = session.dialog(Tool::Inspect);
-    assert!(inspect.description.contains("Important fixture"));
+    session.app.invoke(Side::Left, Tool::Inspect, &session.ctx);
+    session.find_dialog_text("Important fixture");
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn properties_execute_toggle_updates_the_draft_and_apply_saves_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut session = Session::new();
+    let file = session.left.join("original.txt");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let mode = || file.metadata().unwrap().permissions().mode() & 0o7777;
+
+    for finish in ["Cancel", "Apply"] {
+        session.app.invoke(Side::Left, Tool::Inspect, &session.ctx);
+        session.click_dialog_text("Allow owner to execute as a program");
+        session.find_dialog_text("Unsaved changes");
+        session.click_dialog_text("Permissions");
+        session.find_dialog_text("rwxr--r--");
+        assert_eq!(mode(), 0o644);
+        session.click_dialog_text(finish);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while session.app.dialog.is_some() {
+            session.dialog_frame(Vec::new());
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(mode(), if finish == "Apply" { 0o744 } else { 0o644 });
+    }
 }
 
 #[test]

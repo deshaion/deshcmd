@@ -8,6 +8,7 @@ mod operations;
 #[cfg(feature = "perf")]
 mod perf;
 mod preview_cache;
+pub mod properties;
 pub mod read_pool;
 pub mod search;
 mod snapshots;
