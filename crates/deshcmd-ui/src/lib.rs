@@ -1036,7 +1036,23 @@ impl App {
                             JobState::Conflict => AMBER,
                             _ => SUB,
                         };
-                        ui.label(label(job.state.label(), 12., ink));
+                        let state = if job.queue == engine::OperationQueue::Serial {
+                            format!("{} · Serial", job.state.label())
+                        } else {
+                            job.state.label().to_owned()
+                        };
+                        ui.label(label(state, 12., ink));
+                        if let Some(id) = job.blocked_by {
+                            let detail = self
+                                .engine
+                                .jobs
+                                .iter()
+                                .find(|other| other.id == id)
+                                .map(|other| format!("Waiting for {} (job #{id})", other.title))
+                                .unwrap_or_default();
+                            ui.label(label("Waiting for overlap", 12., AMBER))
+                                .on_hover_text(detail);
+                        }
                         if let Some((done, total)) = job.progress.overall() {
                             let shown = if job.state == JobState::Done {
                                 total

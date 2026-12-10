@@ -2,8 +2,8 @@ use std::path::{Component, Path, PathBuf};
 
 use deshcmd_engine::{
     self as engine, Algorithm, ArchiveOperation, ArchiveSelection, Bookmark, Collision, Column,
-    Command, Entry, ExtractLayout, ExtractOptions, ManifestConflict, ManifestMode, MatchOptions,
-    Operation, PackOptions, Side, TransferOptions,
+    Command, Entry, ExtractLayout, ExtractOptions, JobOptions, ManifestConflict, ManifestMode,
+    MatchOptions, Operation, OperationQueue, PackOptions, Side, TransferOptions,
 };
 use eframe::egui;
 use egui::{Align, Id, Layout, TextEdit, Ui};
@@ -117,6 +117,8 @@ pub(crate) struct Dialog {
     secondary: String,
     group: String,
     options: TransferOptions,
+    serial_queue: bool,
+    wait_for_overlap: bool,
     algorithm: Algorithm,
     manifest: ManifestMode,
     manifest_conflict: ManifestConflict,
@@ -150,6 +152,8 @@ impl Dialog {
             secondary: String::new(),
             group: String::new(),
             options: TransferOptions::default(),
+            serial_queue: false,
+            wait_for_overlap: false,
             algorithm: Algorithm::default(),
             manifest: ManifestMode::default(),
             manifest_conflict: ManifestConflict::default(),
@@ -1408,7 +1412,27 @@ impl App {
                     &mut outcome,
                 );
             } else {
-                ui.add_enabled_ui(!validating, |ui| draw_fields(ui, &mut dialog, &mut outcome));
+                ui.add_enabled_ui(!validating, |ui| {
+                    draw_fields(ui, &mut dialog, &mut outcome);
+                    if matches!(
+                        dialog.kind,
+                        Kind::Transfer | Kind::Verify | Kind::VerifyManifests
+                    ) {
+                        ui.checkbox(&mut dialog.serial_queue, "Use serial queue")
+                            .on_hover_text(
+                                "Run in order with other serial jobs. Parallel jobs can still run.",
+                            );
+                    }
+                    if dialog.kind == Kind::Transfer {
+                        ui.checkbox(
+                            &mut dialog.wait_for_overlap,
+                            "Wait for overlapping active jobs",
+                        )
+                        .on_hover_text(
+                            "Check both queues before starting. Later jobs can still overlap.",
+                        );
+                    }
+                });
                 if validating {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1452,7 +1476,7 @@ impl App {
                         Kind::Transfer if matches!(dialog.tool, Tool::Move) => "Move",
                         Kind::Transfer => "Copy",
                         Kind::Hash => "Calculate",
-                        Kind::VerifyManifests => "Verify",
+                        Kind::Verify | Kind::VerifyManifests => "Verify",
                         Kind::Eject => "Unmount",
                         Kind::Bookmark => "Save",
                         _ if only_close => "Close",
@@ -1920,7 +1944,24 @@ impl App {
                 }
             });
             let target = destination.map_or(side, |path| self.operation_target(path, preferred));
-            Action::Command(Command::QueueFor(target, operation, held))
+            if dialog.serial_queue || dialog.wait_for_overlap {
+                let queue = if dialog.serial_queue {
+                    OperationQueue::Serial
+                } else {
+                    OperationQueue::Parallel
+                };
+                Action::Command(Command::QueueConfigured(
+                    target,
+                    operation,
+                    JobOptions {
+                        queue,
+                        hold: held,
+                        wait_for_overlap: dialog.wait_for_overlap,
+                    },
+                ))
+            } else {
+                Action::Command(Command::QueueFor(target, operation, held))
+            }
         };
         let action = match kind {
             Kind::UnlockArchive => Action::Command(Command::UnlockArchive {
