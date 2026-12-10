@@ -30,7 +30,7 @@ fn draw(view: &mut LargeTextView, ctx: &egui::Context, events: Vec<egui::Event>)
         |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 rect = ui.available_rect_before_wrap();
-                view.show(ui);
+                view.show(ui, TextPreviewStyle::default().font_id());
             });
         },
     );

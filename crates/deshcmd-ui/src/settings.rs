@@ -1,8 +1,9 @@
 mod open_with;
 
-use deshcmd_engine::{Column, Command, Settings, Side};
+use deshcmd_engine::{Column, Command, MAX_PARALLEL_WORKERS, Settings, Side};
 use eframe::egui::{self, Align, Id, Layout, Ui, gui_zoom::kb_shortcuts, vec2};
 
+use crate::text_preview::{FONT_SIZE_RANGE, TextPreviewStyle};
 use crate::{App, theme::*};
 
 const MIN_ZOOM: u32 = 75;
@@ -44,7 +45,9 @@ pub(crate) fn zoom_shortcuts(ctx: &egui::Context) {
 enum Page {
     Interface,
     Panels,
+    TextPreview,
     Navigation,
+    Operations,
     Confirmations,
     Visibility,
     Sorting,
@@ -57,7 +60,9 @@ impl Page {
         match self {
             Self::Interface => "Interface",
             Self::Panels => "Panels",
+            Self::TextPreview => "Text Preview",
             Self::Navigation => "Navigation",
+            Self::Operations => "Queue",
             Self::Confirmations => "Confirmations",
             Self::Visibility => "Visibility",
             Self::Sorting => "Sorting",
@@ -74,6 +79,7 @@ pub(crate) struct Preferences {
     show_places: bool,
     show_bottom_bar: bool,
     ui_font: UiFont,
+    text_preview_style: TextPreviewStyle,
     alternate_columns: [bool; 2],
     zoom: u32,
     page: Page,
@@ -87,10 +93,11 @@ impl Preferences {
         ui.spacing_mut().interact_size.y = 21.;
         for (group, pages) in [
             ("Appearance", &[Page::Interface, Page::Panels][..]),
+            ("Quick View", &[Page::TextPreview][..]),
             ("Workspace", &[Page::Navigation][..]),
             (
                 "File operations",
-                &[Page::Confirmations, Page::OpenWith][..],
+                &[Page::Operations, Page::Confirmations, Page::OpenWith][..],
             ),
             (
                 "File lists",
@@ -134,13 +141,23 @@ impl Preferences {
                 });
                 ui.label("Interface font");
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.ui_font, UiFont::UbuntuLight, "Ubuntu Light");
-                    ui.selectable_value(
-                        &mut self.ui_font,
-                        UiFont::DejaVuSansMono,
-                        "DejaVu Sans Mono",
-                    );
+                    for font in [UiFont::UbuntuLight, UiFont::DejaVuSansMono] {
+                        ui.selectable_value(&mut self.ui_font, font, font.name());
+                    }
                 });
+            }
+            Page::TextPreview => {
+                ui.label("Font");
+                ui.horizontal_wrapped(|ui| {
+                    for font in [UiFont::DejaVuSansMono, UiFont::UbuntuLight] {
+                        ui.selectable_value(&mut self.text_preview_style.font, font, font.name());
+                    }
+                });
+                ui.label("Font size");
+                ui.add(
+                    egui::Slider::new(&mut self.text_preview_style.size, FONT_SIZE_RANGE)
+                        .suffix(" pt"),
+                );
             }
             Page::Panels => {
                 ui.label("Panel orientation");
@@ -189,6 +206,13 @@ impl Preferences {
                     &mut self.workspace.double_click_new_tab,
                     "Double-click empty tab bar space to open a new tab",
                 );
+            }
+            Page::Operations => {
+                ui.add(egui::Slider::new(
+                    &mut self.workspace.parallel_workers,
+                    1..=MAX_PARALLEL_WORKERS,
+                ).text("Parallel workers"))
+                    .on_hover_text("Limits bulk jobs in the parallel queue. Folder and empty-file creation have a reserved slot.");
             }
             Page::Confirmations => {
                 ui.checkbox(
@@ -268,6 +292,7 @@ impl App {
             show_places: self.interface.show_places,
             show_bottom_bar: self.interface.show_bottom_bar,
             ui_font: self.interface.ui_font,
+            text_preview_style: self.interface.text_preview_style,
             alternate_columns: self.interface.alternate_columns,
             zoom: zoom_percent(ctx.zoom_factor()),
             page: Page::Interface,
@@ -399,6 +424,7 @@ impl App {
         settings.linked = draft.linked;
         settings.auto_refresh = draft.auto_refresh;
         settings.double_click_new_tab = draft.double_click_new_tab;
+        settings.parallel_workers = draft.parallel_workers.clamp(1, MAX_PARALLEL_WORKERS);
         settings.confirm_trash = draft.confirm_trash;
         settings.confirm_delete = draft.confirm_delete;
         settings.show_modified_time = draft.show_modified_time;
@@ -421,6 +447,7 @@ impl App {
         self.interface.show_places = preferences.show_places;
         self.interface.show_bottom_bar = preferences.show_bottom_bar;
         self.interface.alternate_columns = preferences.alternate_columns;
+        self.interface.text_preview_style = preferences.text_preview_style;
         ctx.set_zoom_factor(zoom_factor(preferences.zoom));
         if self.interface.ui_font != preferences.ui_font {
             self.interface.ui_font = preferences.ui_font;
@@ -509,6 +536,31 @@ mod tests {
         let restored: Settings =
             serde_json::from_str(&serde_json::to_string(&app.engine.snapshot()).unwrap()).unwrap();
         assert!(!restored.confirm_trash && restored.confirm_delete);
+    }
+
+    #[test]
+    fn parallel_worker_limit_defaults_and_persists() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().to_owned();
+        let ctx = egui::Context::default();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &creation,
+            Box::new(TestDesktop::default()),
+            path.clone(),
+            [path.clone(), path],
+            true,
+        );
+        let older_settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(older_settings.parallel_workers, 2);
+        app.open_settings(&ctx);
+        let mut draft = app.preferences.take().unwrap();
+        draft.workspace.parallel_workers = 5;
+        app.save_settings(&draft, &ctx).unwrap();
+
+        let saved = serde_json::to_string(&app.engine.snapshot()).unwrap();
+        let restored: Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.parallel_workers, 5);
     }
 
     #[test]

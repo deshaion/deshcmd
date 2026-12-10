@@ -1026,6 +1026,10 @@ fn app_storage_restores_workspace_and_independent_display_preferences() {
     app.interface.show_places = false;
     app.interface.show_bottom_bar = false;
     app.interface.ui_font = theme::UiFont::DejaVuSansMono;
+    app.interface.text_preview_style = text_preview::TextPreviewStyle {
+        font: theme::UiFont::UbuntuLight,
+        size: 23,
+    };
 
     let mut storage = MemoryStorage::default();
     app.save(&mut storage);
@@ -1049,6 +1053,10 @@ fn app_storage_restores_workspace_and_independent_display_preferences() {
     assert!(!restored.interface.show_places);
     assert!(!restored.interface.show_bottom_bar);
     assert!(restored.interface.ui_font == theme::UiFont::DejaVuSansMono);
+    assert_eq!(
+        restored.interface.text_preview_style,
+        app.interface.text_preview_style
+    );
     let fresh = reopen(true);
     assert_eq!(fresh.engine.pane(Side::Right).tabs.len(), 1);
     assert!(!fresh.engine.settings.stacked);
@@ -1699,6 +1707,121 @@ fn quick_view_changes_between_a_large_log_image_and_unavailable_file() {
     await_preview(&mut app, &binary, &|_, shapes| {
         frame_contains(shapes, "Preview unavailable for this file.")
     });
+}
+
+#[test]
+fn quick_view_copies_selected_text_with_the_keyboard_and_context_menu() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let contents = "Selected café\nSecond line";
+    std::fs::write(root.join("note.txt"), contents).unwrap();
+    let ctx = egui::Context::default();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let desktop = TestDesktop::default();
+    let clipboard = desktop.state.clone();
+    let mut app = App::new(
+        &creation,
+        Box::new(desktop),
+        root.clone(),
+        [root.clone(), root],
+        true,
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    settle(&mut app);
+    app.apply(Action::ToggleQuick(Side::Left), &ctx);
+
+    let preview_style = text_preview::TextPreviewStyle {
+        font: theme::UiFont::UbuntuLight,
+        size: 19,
+    };
+    app.interface.ui_font = theme::UiFont::DejaVuSansMono;
+    theme::set_ui_font(&ctx, app.interface.ui_font);
+    app.interface.text_preview_style = preview_style;
+    let mut draw = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280., 800.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.logic(&ctx, &mut frame);
+                app.ui(ui, &mut frame);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+    fn text_shape<'a>(
+        shapes: &'a [egui::epaint::ClippedShape],
+        text: &str,
+    ) -> Option<&'a egui::epaint::TextShape> {
+        shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape),
+            _ => None,
+        })
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let position = loop {
+        let output = draw(Vec::new());
+        if let Some(shape) = text_shape(&output.shapes, contents) {
+            assert_eq!(
+                shape.galley.job.sections[0].format.font_id,
+                preview_style.font_id()
+            );
+            break shape.pos + vec2(10., 6.);
+        }
+        assert!(Instant::now() < deadline, "Quick View text did not load");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let button = |pos, button, pressed| egui::Event::PointerButton {
+        pos,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let shortcut = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+    };
+    let mut click = |pos, pointer_button| {
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            button(pos, pointer_button, true),
+        ]);
+        draw(vec![button(pos, pointer_button, false)]);
+        draw(Vec::new())
+    };
+    let menu = click(position, egui::PointerButton::Secondary);
+    let select_all = text_shape(&menu.shapes, "Select All")
+        .unwrap()
+        .visual_bounding_rect()
+        .center();
+    let selected = click(select_all, egui::PointerButton::Primary);
+    let selected_text = text_shape(&selected.shapes, contents).unwrap();
+    assert!(selected_text.galley.rows.iter().all(|row| {
+        row.visuals
+            .mesh
+            .vertices
+            .iter()
+            .any(|vertex| vertex.color == text_preview::SELECTION_BG)
+    }));
+
+    let menu = click(position, egui::PointerButton::Secondary);
+    let copy = text_shape(&menu.shapes, "Copy to Clipboard")
+        .unwrap()
+        .visual_bounding_rect()
+        .center();
+    click(copy, egui::PointerButton::Primary);
+    assert_eq!(clipboard.borrow().text.as_deref(), Some(contents));
+
+    clipboard.borrow_mut().text = None;
+    draw(vec![shortcut(Key::A)]);
+    draw(vec![shortcut(Key::C)]);
+    assert_eq!(clipboard.borrow().text.as_deref(), Some(contents));
 }
 
 #[test]

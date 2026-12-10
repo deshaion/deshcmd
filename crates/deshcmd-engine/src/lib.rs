@@ -3,6 +3,7 @@ mod changes;
 mod listing;
 mod navigation;
 mod open_with;
+mod operation_queue;
 mod operations;
 #[cfg(feature = "perf")]
 mod perf;
@@ -33,6 +34,8 @@ pub use listing::{
     preview_cancellable,
 };
 pub use open_with::OpenWithCommand;
+use operation_queue::Access;
+pub use operation_queue::{JobOptions, MAX_PARALLEL_WORKERS, OperationQueue};
 pub use operations::{
     Algorithm, Collision, Conflict, ConflictMetadata, JobPaths, ManifestConflict, ManifestMode,
     Operation, Progress, TransferOptions, VerificationProgress,
@@ -122,6 +125,7 @@ pub struct Settings {
     pub directories_first: bool,
     pub auto_refresh: bool,
     pub double_click_new_tab: bool,
+    pub parallel_workers: usize,
     pub confirm_trash: bool,
     pub confirm_delete: bool,
     pub columns: Vec<Column>,
@@ -146,6 +150,7 @@ impl Default for Settings {
             directories_first: true,
             auto_refresh: true,
             double_click_new_tab: true,
+            parallel_workers: 2,
             confirm_trash: true,
             confirm_delete: true,
             columns: vec![Column::Name, Column::Size, Column::Modified],
@@ -823,6 +828,7 @@ pub enum Command {
     RemoveFavorite(usize),
     Queue(Operation, bool),
     QueueFor(Side, Operation, bool),
+    QueueConfigured(Side, Operation, JobOptions),
     CreateFolder {
         side: Side,
         path: PathBuf,
@@ -882,6 +888,12 @@ pub struct Job {
     pub message: String,
     pub warnings: Vec<String>,
     pub conflict: Option<Conflict>,
+    pub queue: OperationQueue,
+    pub blocked_by: Option<u64>,
+    quick: bool,
+    wait_for_overlap: bool,
+    access: Arc<Access>,
+    checked: HashMap<u64, bool>,
     operation: Option<Operation>,
     focus_on_success: Option<(u64, PathBuf)>,
     control: Arc<Control>,
@@ -889,6 +901,7 @@ pub struct Job {
 
 enum Event {
     JobProgress(u64, Progress),
+    JobOverlaps(u64, Vec<(u64, bool)>),
     Conflict(u64, Conflict),
     ConflictCompared(u64, PathBuf, PathBuf, io::Result<bool>),
     Done {
@@ -934,7 +947,7 @@ pub struct Engine {
     wake: Arc<dyn Fn() + Send + Sync>,
     snapshots: snapshots::Cache,
     watches: watch::Watches,
-    running: Option<u64>,
+    checking_job: Option<u64>,
     archive_cache: Arc<archives::ArchiveCache>,
     revealed_preview: Option<Side>,
     scans: read_pool::ReadPool<ScanKey, ScanResult>,
@@ -990,7 +1003,7 @@ impl Engine {
             wake: wake.clone(),
             snapshots: Default::default(),
             watches: watch::Watches::new(wake.clone()),
-            running: None,
+            checking_job: None,
             archive_cache: Arc::default(),
             revealed_preview: None,
         };
@@ -1083,7 +1096,7 @@ impl Engine {
         self.retain_navigation();
         self.start_scans();
         self.start_views();
-        self.start_job();
+        self.start_jobs();
     }
 
     pub fn set_ignore(&mut self, mask: String) -> io::Result<()> {
@@ -1506,21 +1519,54 @@ impl Engine {
                     self.settings.favorites.remove(index);
                 }
             }
-            Command::Queue(operation, hold) => {
-                self.queue_job(self.settings.active, operation, hold, None)
+            Command::Queue(operation, hold) => self.queue_job(
+                self.settings.active,
+                operation,
+                JobOptions {
+                    hold,
+                    ..JobOptions::default()
+                },
+                None,
+            ),
+            Command::QueueFor(side, operation, hold) => self.queue_job(
+                side,
+                operation,
+                JobOptions {
+                    hold,
+                    ..JobOptions::default()
+                },
+                None,
+            ),
+            Command::QueueConfigured(side, operation, options) => {
+                self.queue_job(side, operation, options, None)
             }
-            Command::QueueFor(side, operation, hold) => self.queue_job(side, operation, hold, None),
             Command::CreateFolder { side, path, hold } => {
                 let tab = self.tab(side);
                 let focus = path
                     .ancestors()
                     .find(|folder| folder.parent() == Some(tab.base()))
                     .map(|folder| (tab.id, folder.to_path_buf()));
-                self.queue_job(side, Operation::Mkdir(path), hold, focus);
+                self.queue_job(
+                    side,
+                    Operation::Mkdir(path),
+                    JobOptions {
+                        hold,
+                        ..JobOptions::default()
+                    },
+                    focus,
+                );
             }
             Command::CreateFile { side, path, hold } => {
                 let focus = (self.tab(side).id, path.clone());
-                self.queue_job(side, Operation::Create(path), hold, Some(focus));
+                self.queue_job(
+                    side,
+                    Operation::Create(path),
+                    JobOptions {
+                        hold,
+                        ..JobOptions::default()
+                    },
+                    Some(focus),
+                );
             }
             Command::PauseJob(id) => {
                 if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
@@ -1529,7 +1575,11 @@ impl Engine {
                             job.control.pause(true);
                             job.state = JobState::Paused;
                         }
-                        JobState::Queued => job.state = JobState::Held,
+                        JobState::Queued => {
+                            job.state = JobState::Held;
+                            job.blocked_by = None;
+                            job.checked.clear();
+                        }
                         _ => {}
                     }
                 }
@@ -1553,8 +1603,9 @@ impl Engine {
                     .find(|j| j.id == id && !j.state.finished())
                 {
                     job.control.cancel();
-                    if self.running != Some(id) {
+                    if job.started.is_none() {
                         job.operation = None;
+                        job.blocked_by = None;
                         job.state = JobState::Cancelled;
                     }
                 }
@@ -2160,16 +2211,18 @@ impl Engine {
         &mut self,
         target: Side,
         operation: Operation,
-        hold: bool,
+        options: JobOptions,
         focus_on_success: Option<(u64, PathBuf)>,
     ) {
         self.ids += 1;
+        let paths = operation.job_paths();
+        let access = Arc::new(Access::new(&operation, &paths));
         self.jobs.push(Job {
             id: self.ids,
             title: operation.label(),
-            paths: operation.job_paths(),
+            paths,
             target,
-            state: if hold {
+            state: if options.hold {
                 JobState::Held
             } else {
                 JobState::Queued
@@ -2180,27 +2233,120 @@ impl Engine {
             message: String::new(),
             warnings: Vec::new(),
             conflict: None,
+            queue: options.queue,
+            blocked_by: None,
+            quick: options.queue == OperationQueue::Parallel
+                && matches!(operation, Operation::Mkdir(_) | Operation::Create(_)),
+            wait_for_overlap: options.wait_for_overlap,
+            access,
+            checked: HashMap::new(),
             operation: Some(operation),
             focus_on_success,
             control: Arc::default(),
         });
     }
 
-    fn start_job(&mut self) {
-        if self.running.is_some() {
-            return;
+    fn start_jobs(&mut self) {
+        let mut active: Vec<_> = self
+            .jobs
+            .iter()
+            .filter(|job| job.started.is_some() && !job.state.finished())
+            .map(|job| (job.id, job.queue, job.quick, job.access.clone()))
+            .collect();
+        let mut parallel = active
+            .iter()
+            .filter(|(_, queue, quick, _)| *queue == OperationQueue::Parallel && !quick)
+            .count();
+        let mut serial = active
+            .iter()
+            .any(|(_, queue, _, _)| *queue == OperationQueue::Serial);
+        let mut quick = active.iter().any(|(_, _, quick, _)| *quick);
+        let limit = self
+            .settings
+            .parallel_workers
+            .clamp(1, MAX_PARALLEL_WORKERS);
+
+        for job in self
+            .jobs
+            .iter_mut()
+            .filter(|job| job.state == JobState::Queued)
+        {
+            job.checked
+                .retain(|id, _| active.iter().any(|(active_id, ..)| id == active_id));
+            job.blocked_by = active
+                .iter()
+                .find_map(|(id, ..)| (job.checked.get(id) == Some(&true)).then_some(*id));
+            // The first eligible serial job owns its place even while checking paths
+            // or waiting for a job in the other queue.
+            if job.quick {
+                if quick {
+                    continue;
+                }
+            } else if job.queue == OperationQueue::Serial {
+                if serial {
+                    continue;
+                }
+                serial = true;
+            } else if parallel >= limit {
+                continue;
+            }
+
+            if job.blocked_by.is_some() {
+                continue;
+            }
+
+            // The optional check includes reads. Bulk jobs always check
+            // competing writes before either job can publish or remove data.
+            let unchecked: Vec<_> = active
+                .iter()
+                .filter(|(id, _, other_quick, access)| {
+                    !job.checked.contains_key(id)
+                        && (job.wait_for_overlap
+                            || (!job.quick && !other_quick && job.access.needs_write_check(access)))
+                })
+                .map(|(id, _, _, access)| (*id, access.clone()))
+                .collect();
+            if !unchecked.is_empty() {
+                if self.checking_job.is_none() {
+                    let id = job.id;
+                    let access = job.access.clone();
+                    let wait = job.wait_for_overlap;
+                    let (sender, wake) = (self.sender.clone(), self.wake.clone());
+                    self.checking_job = Some(id);
+                    std::thread::spawn(move || {
+                        let access = access.resolve();
+                        let overlaps = unchecked
+                            .into_iter()
+                            .map(|(other_id, other)| {
+                                (other_id, access.overlaps(&other.resolve(), wait))
+                            })
+                            .collect();
+                        let _ = sender.send(Event::JobOverlaps(id, overlaps));
+                        wake();
+                    });
+                }
+                continue;
+            }
+
+            active.push((job.id, job.queue, job.quick, job.access.clone()));
+            if job.quick {
+                quick = true;
+            } else if job.queue == OperationQueue::Parallel {
+                parallel += 1;
+            }
+            Self::run_job(job, self.sender.clone(), self.wake.clone());
         }
-        let Some(job) = self.jobs.iter_mut().find(|j| j.state == JobState::Queued) else {
-            return;
-        };
+    }
+
+    fn run_job(job: &mut Job, sender: mpsc::Sender<Event>, wake: Arc<dyn Fn() + Send + Sync>) {
         let id = job.id;
         let Some(operation) = job.operation.take() else {
             return;
         };
         job.started = Some(Instant::now());
         job.state = JobState::Running;
-        self.running = Some(id);
-        let (sender, wake, control) = (self.sender.clone(), self.wake.clone(), job.control.clone());
+        job.checked.clear();
+        let control = job.control.clone();
         std::thread::spawn(move || {
             let report = |progress| {
                 let _ = sender.send(Event::JobProgress(id, progress));
@@ -2380,6 +2526,16 @@ impl Engine {
         self.retain_navigation();
         while let Ok(event) = self.receiver.try_recv() {
             match event {
+                Event::JobOverlaps(id, overlaps) => {
+                    self.checking_job = None;
+                    if let Some(job) = self
+                        .jobs
+                        .iter_mut()
+                        .find(|job| job.id == id && job.state == JobState::Queued)
+                    {
+                        job.checked.extend(overlaps);
+                    }
+                }
                 Event::JobProgress(id, progress) => {
                     if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
                         job.progress = progress;
@@ -2467,7 +2623,6 @@ impl Engine {
                         tab.pending_cursor = Some(path);
                         tab.invalidate_scan();
                     }
-                    self.running = None;
                     self.invalidate_effects(&effects);
                 }
             }
@@ -2505,7 +2660,7 @@ impl Engine {
         self.start_scans();
         self.start_views();
         self.finish_reveals();
-        self.start_job();
+        self.start_jobs();
     }
 }
 

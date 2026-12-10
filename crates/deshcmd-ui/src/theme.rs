@@ -22,15 +22,38 @@ pub const BLUE: C = C::from_rgb(124, 178, 245);
 pub const AMBER: C = C::from_rgb(234, 187, 116);
 pub const RED: C = C::from_rgb(247, 145, 143);
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UiFont {
     #[default]
     UbuntuLight,
     DejaVuSansMono,
 }
 
+const UBUNTU_LIGHT: &str = "Ubuntu-Light";
+
+impl UiFont {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::UbuntuLight => "Ubuntu Light",
+            Self::DejaVuSansMono => "DejaVu Sans Mono",
+        }
+    }
+
+    pub fn font_id(self, size: f32) -> FontId {
+        match self {
+            Self::UbuntuLight => FontId::new(size, FontFamily::Name(UBUNTU_LIGHT.into())),
+            Self::DejaVuSansMono => FontId::monospace(size),
+        }
+    }
+}
+
 pub fn set_ui_font(context: &egui::Context, font: UiFont) {
     let mut fonts = FontDefinitions::default();
+    // Keep the Ubuntu face available for Quick View when the interface uses DejaVu.
+    fonts.families.insert(
+        FontFamily::Name(UBUNTU_LIGHT.into()),
+        fonts.families[&FontFamily::Proportional].clone(),
+    );
     let mono = "DejaVu Sans Mono";
     fonts.font_data.insert(
         mono.into(),

@@ -15,7 +15,7 @@ use crate::folder_sizes::FolderSizes;
 use crate::loading::{pending_since, spinner_ready};
 use crate::open_with;
 use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews, QUICK_PIXELS};
-use crate::text_preview::LargeTextView;
+use crate::text_preview::{LargeTextView, TextPreviewStyle, show_text};
 use crate::{Action, child, path_label, theme::*};
 
 // Tabs, navigation, and room for the details header and one row.
@@ -43,6 +43,7 @@ pub(crate) struct PanelUi {
     request_path: bool,
     active_tab_in_strip: Option<(usize, u64, String, f32)>,
     large_text: Option<LargeTextView>,
+    pub(crate) preview_text_id: Option<Id>,
     preview_page: Option<(u64, u64, Range<usize>)>,
     folder_sizes: FolderSizes,
     listing_pending: Option<((u64, u64), Instant)>,
@@ -62,7 +63,7 @@ pub(crate) struct PaneScreen<'a> {
     pub open_with_commands: &'a [engine::OpenWithCommand],
     pub reveal_cursor: bool,
     pub pending_jobs: &'a [&'a engine::Job],
-    pub preview: Option<(Side, Option<&'a Entry>)>,
+    pub preview: Option<(Option<&'a Entry>, TextPreviewStyle)>,
     pub history_preview: Option<engine::HistoryPreview<'a>>,
 }
 
@@ -185,7 +186,7 @@ impl PanelUi {
             body
         };
         if let Some(selection) = preview {
-            show_preview(
+            self.preview_text_id = show_preview(
                 root,
                 rect,
                 side,
@@ -196,6 +197,7 @@ impl PanelUi {
             );
             return;
         }
+        self.preview_text_id = None;
         self.large_text = None;
         self.folder_sizes.update(root.ctx(), tab);
         let display_path = tab.location().display_path();
@@ -1768,11 +1770,12 @@ fn show_preview(
     root: &mut Ui,
     rect: Rect,
     side: Side,
-    (source, entry): (Side, Option<&Entry>),
+    (entry, style): (Option<&Entry>, TextPreviewStyle),
     previews: &mut Previews,
     large_text: &mut Option<LargeTextView>,
     actions: &mut Vec<Action>,
-) {
+) -> Option<Id> {
+    let source = side.other();
     if large_text.as_ref().is_some_and(|view| {
         entry.is_none_or(|entry| entry.archive.is_some() || !view.matches(entry))
     }) {
@@ -1795,7 +1798,7 @@ fn show_preview(
     ui.separator();
     let Some(entry) = entry else {
         ui.label(label("Select a file to preview.", 13., SUB));
-        return;
+        return None;
     };
     ui.label(label(&entry.name, 17., TEXT).strong());
     ui.label(mono(
@@ -1835,14 +1838,20 @@ fn show_preview(
                         previews.take_focus_completed_load(),
                     )
                 });
-                view.show(&mut ui);
+                let font = style.font_id();
+                return view.show(&mut ui, font);
             }
             Some(CachedPreview::Text(text)) => {
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .show(&mut ui, |ui| {
-                        ui.add(egui::Label::new(mono(text, 12., TEXT)).selectable(true));
-                    });
+                let id = ui
+                    .scope_id()
+                    .with((&entry.path, entry.modified, entry.size));
+                let font = style.font_id();
+                return Some(
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(&mut ui, |ui| show_text(ui, id, text, font, false))
+                        .inner,
+                );
             }
             Some(CachedPreview::None) => {
                 ui.label(label("Preview unavailable for this file.", 13., SUB));
@@ -1860,6 +1869,7 @@ fn show_preview(
             }
         }
     }
+    None
 }
 
 pub(crate) fn tree(
