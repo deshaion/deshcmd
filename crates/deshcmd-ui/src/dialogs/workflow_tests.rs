@@ -568,3 +568,28 @@ fn named_workspaces_and_numbered_parts_use_dialog_defaults() {
         Kind::Favorites
     ));
 }
+
+#[test]
+fn copy_and_verify_dialogs_submit_their_queue_options() {
+    let mut session = Session::new();
+    let mut copy = session.dialog(Tool::Copy);
+    assert!(!copy.serial_queue && !copy.wait_for_overlap);
+    copy.serial_queue = true;
+    copy.wait_for_overlap = true;
+    session.app.submit(&copy, true, &session.ctx).unwrap();
+    let job = session.app.engine.jobs.last().unwrap();
+    assert_eq!(job.queue, OperationQueue::Serial);
+    assert_eq!(job.state, engine::JobState::Held);
+    session.app.engine.dispatch(Command::CancelJob(job.id));
+
+    let mut verify = session.dialog(Tool::Verify);
+    verify.flags[0] = false;
+    verify.algorithm = Algorithm::Crc32;
+    verify.primary = "4b8e39ef".into();
+    verify.serial_queue = true;
+    session.submit(&verify);
+    assert_eq!(
+        session.app.engine.jobs.last().unwrap().queue,
+        OperationQueue::Serial
+    );
+}

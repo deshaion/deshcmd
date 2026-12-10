@@ -1428,3 +1428,42 @@ fn windows_path_label_displays_drive_and_unc_paths_in_standard_form() {
     let long_path = format!(r"\\?\C:\{}\{}", "a".repeat(128), "b".repeat(128));
     assert_eq!(windows_path_label(&long_path), long_path);
 }
+
+#[test]
+fn operation_queue_reserves_capacity_and_keeps_serial_jobs_in_order() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let mut engine = Engine::new(
+        root.clone(),
+        [root.clone(), root.clone()],
+        Settings {
+            parallel_workers: 1,
+            ..Settings::default()
+        },
+        || {},
+    );
+    let serial = JobOptions {
+        queue: OperationQueue::Serial,
+        ..JobOptions::default()
+    };
+    engine.dispatch(Command::Queue(Operation::Benchmark, false));
+    engine.dispatch(Command::QueueConfigured(
+        Side::Left,
+        Operation::Benchmark,
+        serial,
+    ));
+    engine.dispatch(Command::QueueConfigured(
+        Side::Left,
+        Operation::Benchmark,
+        serial,
+    ));
+    engine.dispatch(Command::CreateFolder {
+        side: Side::Left,
+        path: root.join("new"),
+        hold: false,
+    });
+    assert_eq!(engine.jobs[0].state, JobState::Running);
+    assert_eq!(engine.jobs[1].state, JobState::Running);
+    assert_eq!(engine.jobs[2].state, JobState::Queued);
+    assert_eq!(engine.jobs[3].state, JobState::Running);
+}

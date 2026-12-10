@@ -3,8 +3,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use deshcmd_engine::{
-    Algorithm, Collision, Command, Engine, JobState, Location, ManifestMode, MatchOptions,
-    Operation, Select, Settings, Side, Step, TabLock, TransferOptions,
+    Algorithm, Collision, Command, Engine, JobOptions, JobState, Location, ManifestMode,
+    MatchOptions, Operation, OperationQueue, Select, Settings, Side, Step, TabLock,
+    TransferOptions,
 };
 
 fn pump(engine: &mut Engine, done: impl Fn(&Engine) -> bool) {
@@ -1404,7 +1405,10 @@ fn transfer_conflict_can_be_compared_then_cancelled_after_resuming() {
     engine.dispatch(Command::PauseJob(id));
     assert_eq!(engine.jobs[0].state, JobState::Paused);
     engine.dispatch(Command::Queue(
-        Operation::Create(right.join("later")),
+        Operation::Export {
+            output: right.join("later"),
+            contents: String::new(),
+        },
         false,
     ));
     let later = engine.jobs[1].id;
@@ -1516,4 +1520,109 @@ fn reveal_reports_excluded_hits_and_previews_only_the_requested_entry() {
                 .is_some_and(|entry| entry.path == visible)
     });
     assert_eq!(engine.take_revealed_preview(), Some(Side::Left));
+}
+
+#[test]
+fn quick_jobs_and_independent_copies_run_while_checked_copy_waits_across_queues() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let [source, first, second, third] =
+        ["source", "first", "second", "third"].map(|name| root.join(name));
+    for path in [&source, &first, &second, &third] {
+        fs::create_dir(path).unwrap();
+    }
+    let input = source.join("file");
+    fs::write(&input, "incoming").unwrap();
+    fs::write(first.join("file"), "existing").unwrap();
+    let mut engine = open(&source, &first);
+    engine.settings.parallel_workers = 1;
+    let copy = |destination| Operation::Transfer {
+        paths: vec![input.clone()],
+        destination,
+        moving: false,
+        options: TransferOptions::default(),
+    };
+    engine.dispatch(Command::QueueConfigured(
+        Side::Right,
+        copy(first.clone()),
+        JobOptions {
+            queue: OperationQueue::Serial,
+            ..JobOptions::default()
+        },
+    ));
+    let blocking_id = engine.jobs[0].id;
+    pump(&mut engine, |engine| {
+        engine.jobs[0].state == JobState::Conflict
+    });
+
+    engine.dispatch(Command::QueueConfigured(
+        Side::Right,
+        copy(second.clone()),
+        JobOptions {
+            wait_for_overlap: true,
+            ..JobOptions::default()
+        },
+    ));
+    engine.dispatch(Command::Queue(copy(third.clone()), false));
+    let new = source.join("new-folder");
+    engine.dispatch(Command::CreateFolder {
+        side: Side::Left,
+        path: new.clone(),
+        hold: false,
+    });
+    pump(&mut engine, |engine| {
+        engine.jobs[1].blocked_by == Some(blocking_id)
+            && engine.jobs[2].state.finished()
+            && engine.jobs[3].state.finished()
+    });
+    assert!(new.is_dir());
+    assert!(!second.join("file").exists());
+    assert_eq!(fs::read(third.join("file")).unwrap(), b"incoming");
+    assert_eq!(engine.jobs[0].state, JobState::Conflict);
+
+    engine.dispatch(Command::CancelJob(blocking_id));
+    pump(&mut engine, |engine| engine.jobs[1].state.finished());
+    assert_eq!(engine.jobs[0].state, JobState::Cancelled);
+    assert_eq!(engine.jobs[1].state, JobState::Done);
+    assert_eq!(engine.jobs[1].blocked_by, None);
+    assert_eq!(fs::read(second.join("file")).unwrap(), b"incoming");
+    assert_eq!(fs::read(first.join("file")).unwrap(), b"existing");
+}
+
+#[test]
+fn unchecked_copies_with_a_shared_destination_wait_for_the_active_writer() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let [left, other, dest] = ["left", "other", "dest"].map(|name| root.join(name));
+    for path in [&left, &other, &dest] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(left.join("file"), "first copy").unwrap();
+    fs::write(other.join("file"), "second copy").unwrap();
+    fs::write(dest.join("file"), "existing").unwrap();
+    let mut engine = open(&left, &dest);
+    let copy = |source: &Path, collision| Operation::Transfer {
+        paths: vec![source.join("file")],
+        destination: dest.clone(),
+        moving: false,
+        options: TransferOptions {
+            collision,
+            ..TransferOptions::default()
+        },
+    };
+    engine.dispatch(Command::Queue(copy(&left, Collision::Ask), false));
+    let active = engine.jobs[0].id;
+    pump(&mut engine, |engine| {
+        engine.jobs[0].state == JobState::Conflict
+    });
+    engine.dispatch(Command::Queue(copy(&other, Collision::Replace), false));
+    pump(&mut engine, |engine| {
+        engine.jobs[1].blocked_by == Some(active)
+    });
+    assert_eq!(fs::read(dest.join("file")).unwrap(), b"existing");
+
+    engine.dispatch(Command::Resolve(active, Collision::Skip, false));
+    pump(&mut engine, |engine| engine.jobs[1].state.finished());
+    assert_eq!(engine.jobs[1].state, JobState::Done);
+    assert_eq!(fs::read(dest.join("file")).unwrap(), b"second copy");
 }

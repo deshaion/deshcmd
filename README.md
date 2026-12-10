@@ -78,7 +78,7 @@ Update signing authenticates files to DeshCmd. macOS Gatekeeper and Windows Smar
 - Independent panels with tabs, tab pins and locks, named workspaces, bookmarks, breadcrumbs, history, a folder tree, and mounted volumes. The panel divider is draggable. Layout can be side by side or stacked.
 - Details, compact, gallery, and recursive flat views. Quick View shows common images and UTF-8 text. Quick Search jumps to matching names, while the filter narrows the visible list.
 - Keyboard and mouse marking, mask and attribute matching, reusable selections, clipboard actions, and import/export of path lists and displayed details.
-- Background copy and move with conflict choices, symlink options, masks, and copy verification. Create, rename, trash, delete, link, or change file attributes, and inspect logs and progress from **Queue**.
+- Background copy and move with conflict choices, symlink options, masks, and copy verification. Use configurable parallel workers or the serial queue, with a reserved slot for folder and empty-file creation. Create, rename, trash, delete, link, or change file attributes, and inspect logs and progress from **Queue**.
 - Split and join files, generate and verify checksum manifests, compare a file with a pasted digest, and benchmark supported hash algorithms.
 
 Open **Help → Keyboard shortcuts** or press **F1**. Press **Shift+F4** to create a text file and **Ctrl+.** to toggle hidden files. **Right** opens the focused directory, **Left** goes up one directory, and **Ctrl+Q** toggles the focused file’s preview in the opposite panel. **Tab** switches panels, **Ctrl+L** edits the location, and **F5** and **F6** copy and move to the opposite panel.
