@@ -13,6 +13,7 @@ use egui::{
 use crate::dialogs::{self, Tool};
 use crate::folder_sizes::FolderSizes;
 use crate::loading::{pending_since, spinner_ready};
+use crate::open_with;
 use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews, QUICK_PIXELS};
 use crate::text_preview::{LargeTextView, TextPreviewStyle, show_text};
 use crate::{Action, child, path_label, theme::*};
@@ -58,6 +59,8 @@ pub(crate) struct PaneScreen<'a> {
     pub show_modified_time: bool,
     pub double_click_new_tab: bool,
     pub show_file_tooltips: bool,
+    pub open_with: &'a mut open_with::Menu,
+    pub open_with_commands: &'a [engine::OpenWithCommand],
     pub reveal_cursor: bool,
     pub pending_jobs: &'a [&'a engine::Job],
     pub preview: Option<(Option<&'a Entry>, TextPreviewStyle)>,
@@ -135,6 +138,8 @@ impl PanelUi {
             show_modified_time,
             double_click_new_tab,
             show_file_tooltips,
+            open_with,
+            open_with_commands,
             reveal_cursor,
             preview,
             history_preview,
@@ -288,13 +293,18 @@ impl PanelUi {
             }
             contents.separator();
         }
+        let mut row_menus = RowMenus {
+            open_with,
+            open_with_commands,
+            show_tooltips: show_file_tooltips,
+        };
         let page = match tab.saved.view {
             View::Gallery => gallery(
                 &mut contents,
                 tab,
                 side,
                 reveal_cursor,
-                show_file_tooltips,
+                &mut row_menus,
                 previews,
                 actions,
             ),
@@ -306,9 +316,9 @@ impl PanelUi {
                     columns: (tab.saved.view == View::Details).then_some(columns),
                     show_modified_time,
                     reveal: reveal_cursor,
-                    show_tooltips: show_file_tooltips,
                     folder_sizes: &self.folder_sizes,
                 },
+                &mut row_menus,
                 actions,
             ),
         };
@@ -996,8 +1006,13 @@ struct ListDisplay<'a> {
     columns: Option<&'a [Column]>,
     show_modified_time: bool,
     reveal: bool,
-    show_tooltips: bool,
     folder_sizes: &'a FolderSizes,
+}
+
+struct RowMenus<'a> {
+    open_with: &'a mut open_with::Menu,
+    open_with_commands: &'a [engine::OpenWithCommand],
+    show_tooltips: bool,
 }
 
 fn rows(
@@ -1005,13 +1020,13 @@ fn rows(
     tab: &Tab,
     side: Side,
     display: ListDisplay<'_>,
+    row_menus: &mut RowMenus<'_>,
     actions: &mut Vec<Action>,
 ) -> Range<usize> {
     let ListDisplay {
         columns,
         show_modified_time,
         reveal,
-        show_tooltips,
         folder_sizes,
     } = display;
     let width = ui.available_width();
@@ -1089,7 +1104,7 @@ fn rows(
             for index in range.clone() {
                 let entry = tab.visible_entry(index).unwrap();
                 let (rect, response) = file_row(ui, vec2(width, h), side, tab, entry);
-                row_interaction(ui, &response, entry, tab, side, show_tooltips, actions);
+                row_interaction(ui, &response, entry, tab, side, row_menus, actions);
                 let marked = tab.is_marked(&entry.path);
                 let focused = tab.cursor_position() == Some(index);
                 let background = if marked {
@@ -1190,7 +1205,7 @@ fn row_interaction(
     entry: &Entry,
     tab: &Tab,
     side: Side,
-    show_tooltips: bool,
+    row_menus: &mut RowMenus<'_>,
     actions: &mut Vec<Action>,
 ) {
     let marked = tab.is_marked(&entry.path);
@@ -1248,7 +1263,7 @@ fn row_interaction(
         };
         response.dnd_set_drag_payload(Drag(paths));
     }
-    if show_tooltips {
+    if row_menus.show_tooltips {
         response.clone().on_hover_text({
             let mut hint = format!("{}\n{}", path_label(&entry.path), entry.kind.label());
             if !entry.is_dir() {
@@ -1260,10 +1275,29 @@ fn row_interaction(
             hint
         });
     }
+    let can_open_with = !entry.is_dir() && entry.archive.is_none();
+    if can_open_with
+        && tab
+            .current()
+            .is_some_and(|current| current.path == entry.path)
+    {
+        row_menus.open_with.shortcut_menu(
+            response,
+            side,
+            &entry.path,
+            row_menus.open_with_commands,
+            actions,
+        );
+    }
     response.context_menu(|ui| {
         if ui.button("Open").clicked() {
             actions.push(Action::Open(side, entry.clone(), false));
             ui.close();
+        }
+        if can_open_with {
+            row_menus
+                .open_with
+                .submenu(ui, &entry.path, row_menus.open_with_commands, actions);
         }
         if entry.is_dir() && ui.button("Open in background tab").clicked() {
             actions.push(Action::Open(side, entry.clone(), true));
@@ -1305,7 +1339,7 @@ fn gallery(
     tab: &Tab,
     side: Side,
     reveal: bool,
-    show_tooltips: bool,
+    row_menus: &mut RowMenus<'_>,
     previews: &mut Previews,
     actions: &mut Vec<Action>,
 ) -> Range<usize> {
@@ -1332,7 +1366,7 @@ fn gallery(
                     for index in row * columns..(row * columns + columns).min(tab.visible_count()) {
                         let entry = tab.visible_entry(index).unwrap();
                         let (outer, response) = file_row(ui, vec2(width, height), side, tab, entry);
-                        row_interaction(ui, &response, entry, tab, side, show_tooltips, actions);
+                        row_interaction(ui, &response, entry, tab, side, row_menus, actions);
                         let rect = outer.shrink(4.);
                         let marked = tab.is_marked(&entry.path);
                         let (icon, ink) = icon_for(entry.kind);

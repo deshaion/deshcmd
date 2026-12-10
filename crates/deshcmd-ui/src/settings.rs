@@ -1,3 +1,5 @@
+mod open_with;
+
 use deshcmd_engine::{Column, Command, MAX_PARALLEL_WORKERS, Settings, Side};
 use eframe::egui::{self, Align, Id, Layout, Ui, gui_zoom::kb_shortcuts, vec2};
 
@@ -50,6 +52,7 @@ enum Page {
     Visibility,
     Sorting,
     Columns,
+    OpenWith,
 }
 
 impl Page {
@@ -64,6 +67,7 @@ impl Page {
             Self::Visibility => "Visibility",
             Self::Sorting => "Sorting",
             Self::Columns => "Columns",
+            Self::OpenWith => "Open with",
         }
     }
 }
@@ -80,6 +84,7 @@ pub(crate) struct Preferences {
     zoom: u32,
     page: Page,
     error: Option<String>,
+    open_with: open_with::CommandSettings,
 }
 
 impl Preferences {
@@ -92,7 +97,7 @@ impl Preferences {
             ("Workspace", &[Page::Navigation][..]),
             (
                 "File operations",
-                &[Page::Operations, Page::Confirmations][..],
+                &[Page::Operations, Page::Confirmations, Page::OpenWith][..],
             ),
             (
                 "File lists",
@@ -117,6 +122,7 @@ impl Preferences {
     fn page(&mut self, ui: &mut Ui) {
         ui.heading(self.page.title());
         match self.page {
+            Page::OpenWith => self.open_with.table(ui, &self.workspace.open_with_commands),
             Page::Interface => {
                 ui.label("Interface zoom");
                 ui.horizontal(|ui| {
@@ -291,7 +297,16 @@ impl App {
             zoom: zoom_percent(ctx.zoom_factor()),
             page: Page::Interface,
             error: None,
+            open_with: open_with::CommandSettings::default(),
         });
+    }
+
+    pub(crate) fn open_command_settings(&mut self, ctx: &egui::Context, extension: Option<&str>) {
+        self.open_settings(ctx);
+        if let Some(preferences) = &mut self.preferences {
+            preferences.page = Page::OpenWith;
+            preferences.open_with.add(extension);
+        }
     }
 
     pub(crate) fn show_settings(&mut self, ctx: &egui::Context) {
@@ -340,11 +355,16 @@ impl App {
                         vec2(ui.available_width(), height),
                         Layout::top_down(Align::Min),
                         |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt(("settings-page", preferences.page.title()))
-                                .max_height(height)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| preferences.page(ui));
+                            if preferences.page == Page::OpenWith {
+                                ui.set_height(height);
+                                preferences.page(ui);
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("settings-page", preferences.page.title()))
+                                    .max_height(height)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| preferences.page(ui));
+                            }
                         },
                     );
                 },
@@ -360,18 +380,23 @@ impl App {
                 cancel |= ui.button("Cancel").clicked();
             });
         });
-        if save {
-            match self.save_settings(&preferences, ctx) {
-                Ok(()) => return,
-                Err(error) => {
-                    preferences.page = Page::Visibility;
-                    preferences.error = Some(error.to_string());
+        if preferences.open_with.is_editing() {
+            let commands = &mut preferences.workspace.open_with_commands;
+            preferences
+                .open_with
+                .show_editor(ctx, commands, &mut *self.desktop, &self.engine.home);
+        } else {
+            if save && !cancel {
+                match self.save_settings(&preferences, ctx) {
+                    Ok(()) => return,
+                    Err(error) => preferences.error = Some(error.to_string()),
                 }
             }
+            if cancel || modal.should_close() {
+                return;
+            }
         }
-        if !cancel && !modal.should_close() {
-            self.preferences = Some(preferences);
-        }
+        self.preferences = Some(preferences);
     }
 
     fn save_settings(
@@ -380,6 +405,14 @@ impl App {
         ctx: &egui::Context,
     ) -> std::io::Result<()> {
         let draft = &preferences.workspace;
+        for (index, command) in draft.open_with_commands.iter().enumerate() {
+            command.validate().map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("Open with command {} — {error}", index + 1),
+                )
+            })?;
+        }
         if self.engine.settings.ignore != draft.ignore {
             self.engine.set_ignore(draft.ignore.clone())?;
         }
@@ -395,6 +428,9 @@ impl App {
         settings.confirm_trash = draft.confirm_trash;
         settings.confirm_delete = draft.confirm_delete;
         settings.show_modified_time = draft.show_modified_time;
+        settings
+            .open_with_commands
+            .clone_from(&draft.open_with_commands);
         settings.columns.clone_from(&draft.columns);
         settings
             .alternate_columns
@@ -432,6 +468,48 @@ impl App {
 mod tests {
     use super::*;
     use crate::tests::TestDesktop;
+
+    #[test]
+    fn open_with_settings_prefill_validate_and_persist_multiple_rules() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_path_buf();
+        let ctx = egui::Context::default();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &creation,
+            Box::new(TestDesktop::default()),
+            path.clone(),
+            [path.clone(), path],
+            true,
+        );
+        app.open_command_settings(&ctx, Some("JPG"));
+        let mut draft = app.preferences.take().unwrap();
+        assert!(draft.page == Page::OpenWith);
+        assert!(draft.open_with.is_editing());
+        assert!(draft.workspace.open_with_commands.is_empty());
+        assert!(app.engine.settings.open_with_commands.is_empty());
+
+        let mut rule = deshcmd_engine::OpenWithCommand::for_extension(Some("JPG"));
+        rule.name = "Edit image".into();
+        rule.executable = "image-editor".into();
+        let mut another = rule.clone();
+        another.name = "View image".into();
+        draft.workspace.open_with_commands = vec![rule, another];
+        draft.workspace.open_with_commands[1].name.clear();
+        assert!(app.save_settings(&draft, &ctx).is_err());
+        assert!(app.engine.settings.open_with_commands.is_empty());
+        draft.workspace.open_with_commands[1].name = "View image".into();
+        app.save_settings(&draft, &ctx).unwrap();
+
+        let stored = serde_json::to_string(&app.engine.snapshot()).unwrap();
+        let restored: Settings = serde_json::from_str(&stored).unwrap();
+        assert_eq!(
+            restored.open_with_commands,
+            draft.workspace.open_with_commands
+        );
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.open_with_commands.is_empty());
+    }
 
     #[test]
     fn deletion_confirmations_default_on_and_can_be_saved_independently() {

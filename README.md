@@ -6,7 +6,7 @@ DeshCmd is a native dual-pane file manager for local files and mounted volumes. 
 
 ## Build and run
 
-Install Rust 1.95 or later and a C toolchain for the native dependencies. On Linux, run under Wayland or X11 with a wgpu-compatible graphics driver. For example, Debian and Ubuntu systems can use `build-essential`, `pkg-config`, `libvulkan1`, and the Vulkan driver for their GPU. Native file pickers use the desktop's XDG portal or a desktop dialog fallback. The Linux unmount action uses `gio`, provided by `libglib2.0-bin` on Debian-based systems.
+Install Rust 1.95 or later and a C toolchain for the native dependencies. On Linux, run under Wayland or X11 with a wgpu-compatible graphics driver. Debian and Ubuntu systems can use `build-essential`, `pkg-config`, `libglib2.0-dev`, `libvulkan1`, and the Vulkan driver for their GPU. Open with uses GIO from GLib. Native file pickers use the desktop's XDG portal or a desktop dialog fallback. The Linux unmount action uses the `gio` command, provided by `libglib2.0-bin` on Debian-based systems.
 
 ```sh
 cargo run -p deshcmd
@@ -85,6 +85,8 @@ Update signing authenticates files to DeshCmd. macOS Gatekeeper and Windows Smar
 Open **Help → Keyboard shortcuts** or press **F1**. Press **Shift+F4** to create a text file and **Ctrl+.** to toggle hidden files. **Right** opens the focused directory, **Left** goes up one directory, and **Ctrl+Q** toggles the focused file’s preview in the opposite panel. **Tab** switches panels, **Ctrl+L** edits the location, and **F5** and **F6** copy and move to the opposite panel.
 
 Double-click a file or press **Enter** to open it. On Linux and macOS, executable binaries and scripts with a shebang run from their containing folder. Windows uses the system’s default action to launch programs. Images, documents, and other files open in the application associated with their type by the desktop.
+
+Right-click a local file and pick a registered application or custom command from the **Open with** submenu. Press **Shift+Enter** to open the same choices for the focused file. **Settings → File operations → Open with** lists custom commands by name, extension, and executable. Double-click a row to edit or remove its command, then click **Save** in Settings to commit your changes. Add file extension chips and enter or browse for an executable. Separate arguments with spaces and use double quotes around any argument that contains spaces. Select **+ {file}** to insert the selected file path as an argument. The preview shows the executable and argument template and can be copied. Saved commands are available for matching extensions inside DeshCmd. Flatpak uses the host's app chooser for system apps and runs custom commands inside its sandbox.
 
 Press **Ctrl+Shift+C** (**Cmd+Shift+C** on macOS) to copy the full path of the focused item or the full paths of all marked items.
 

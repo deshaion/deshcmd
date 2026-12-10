@@ -12,6 +12,8 @@ use deshcmd_ui::{App, Desktop, Place};
 use eframe::egui;
 
 mod launch;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod open_with;
 
 struct NativeDesktop {
     clipboard: Option<arboard::Clipboard>,
@@ -64,6 +66,10 @@ impl Desktop for NativeDesktop {
     fn open(&mut self, path: &Path) -> Result<(), String> {
         launch::open_file(path)
             .map_err(|error| format!("{}: {error}", deshcmd_engine::path_label(path)))
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn open_with(&self) -> Option<deshcmd_ui::OpenWithDesktop> {
+        Some(open_with::desktop())
     }
     fn open_terminal(&mut self, directory: &Path) -> Result<(), String> {
         terminal::open(directory)
