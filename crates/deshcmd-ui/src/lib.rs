@@ -7,6 +7,7 @@ mod open_with;
 mod panes;
 mod previews;
 mod probes;
+mod properties;
 mod settings;
 mod text_preview;
 mod theme;
@@ -362,15 +363,25 @@ impl App {
         read: impl FnOnce() -> R + Send + 'static,
         apply: impl FnOnce(&mut Self, &egui::Context, R) + Send + 'static,
     ) {
-        let revision = self.dialog_revision;
         let origin = self.engine.tab(side).navigation_stamp();
+        self.run_for_dialog(read, move |app, ctx, result| {
+            if app.engine.tab(side).navigation_stamp() == origin {
+                apply(app, ctx, result);
+            }
+        });
+    }
+
+    fn run_for_dialog<R: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> R + Send + 'static,
+        finish: impl FnOnce(&mut Self, &egui::Context, R) + Send + 'static,
+    ) {
+        let revision = self.dialog_revision;
         self.dialog_reads.submit((), move |_| {
-            let result = read();
+            let result = work();
             Box::new(move |app, ctx| {
-                if app.dialog_revision == revision
-                    && app.engine.tab(side).navigation_stamp() == origin
-                {
-                    apply(app, ctx, result);
+                if app.dialog_revision == revision {
+                    finish(app, ctx, result);
                 }
             })
         });

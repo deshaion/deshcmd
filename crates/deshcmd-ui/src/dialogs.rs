@@ -8,6 +8,7 @@ use deshcmd_engine::{
 use eframe::egui;
 use egui::{Align, Id, Layout, TextEdit, Ui};
 
+use crate::properties::{self, Properties};
 use crate::{Action, App, COPY_PATH_SHORTCUT, FileClipboard, path_label, submenu, theme::*};
 
 const CONFLICT_RESIZE_GUTTER: f32 = 12.;
@@ -135,6 +136,7 @@ pub(crate) struct Dialog {
     focus_footer: bool,
     error: Option<String>,
     validating: Option<(u64, u64)>,
+    properties: Option<Properties>,
 }
 
 impl Dialog {
@@ -173,6 +175,7 @@ impl Dialog {
             ),
             error: None,
             validating: None,
+            properties: None,
         }
     }
     pub fn transfer(side: Side, paths: Vec<PathBuf>, destination: PathBuf, moving: bool) -> Self {
@@ -611,6 +614,7 @@ impl App {
                     | Tool::CopyDetails
                     | Tool::ExportDetails
                     | Tool::OpenTerminal
+                    | Tool::Inspect
                     | Tool::JobDetails(_)
             )
         {
@@ -943,22 +947,21 @@ impl App {
                         Kind::Inspect,
                         tool,
                         side,
-                        "File properties",
+                        "Properties",
                         vec![entry.path.clone()],
                     );
-                    dialog.description = describe(entry);
+                    dialog.properties = Some(Properties::new(entry.clone()));
                     if entry.archive.is_none() {
                         let path = entry.path.clone();
-                        self.read_for_tab(
-                            side,
-                            move || engine::local_properties(&path),
-                            move |app, _, extra| {
-                                if let (Some(dialog), Some(extra)) = (&mut app.dialog, extra)
-                                    && dialog.kind == Kind::Inspect
-                                    && dialog.side == side
+                        self.run_for_dialog(
+                            move || engine::properties::read(&path),
+                            |app, _, result| {
+                                if let Some(properties) = app
+                                    .dialog
+                                    .as_mut()
+                                    .and_then(|dialog| dialog.properties.as_mut())
                                 {
-                                    dialog.description.push('\n');
-                                    dialog.description.push_str(&extra);
+                                    properties.loaded(result);
                                 }
                             },
                         );
@@ -1383,6 +1386,33 @@ impl App {
             return;
         }
         let mut dialog = self.dialog.take().unwrap();
+        if let Some(properties) = &mut dialog.properties {
+            match properties.show(ctx) {
+                properties::Outcome::KeepOpen => self.dialog = Some(dialog),
+                properties::Outcome::Close => self.cancel_dialog_read(),
+                properties::Outcome::Apply(original, mode) => {
+                    let path = dialog.paths[0].clone();
+                    self.dialog = Some(dialog);
+                    self.run_for_dialog(
+                        move || original.apply(&path, mode),
+                        move |app, _, result| {
+                            if result.is_ok() {
+                                app.engine.dispatch(Command::Refresh);
+                            }
+                            if let Some(properties) = app
+                                .dialog
+                                .as_mut()
+                                .and_then(|dialog| dialog.properties.as_mut())
+                                && properties.applied(mode, result)
+                            {
+                                app.dialog = None;
+                            }
+                        },
+                    );
+                }
+            }
+            return;
+        }
         if dialog
             .validating
             .is_some_and(|origin| origin != self.engine.tab(dialog.side).navigation_stamp())
@@ -1460,10 +1490,7 @@ impl App {
                     outcome = Outcome::Submit(true);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let only_close = matches!(
-                        dialog.kind,
-                        Kind::Inspect | Kind::Favorites | Kind::HelpDetail
-                    );
+                    let only_close = matches!(dialog.kind, Kind::Favorites | Kind::HelpDetail);
                     let button_text = match dialog.kind {
                         Kind::Delete if matches!(dialog.tool, Tool::Trash) => "Move to Trash",
                         Kind::Delete => "Delete permanently",
@@ -2491,7 +2518,7 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
             ui.label(label("File contents will be overwritten before deletion. Recovery may still be possible on SSDs, snapshots, and copy-on-write storage.",13.,RED));
             field(ui, "Overwrite passes", numeric, focus);
         }
-        Kind::Inspect | Kind::HelpDetail => {
+        Kind::HelpDetail => {
             egui::ScrollArea::vertical()
                 .max_height(325.)
                 .show(ui, |ui| {
@@ -2500,6 +2527,7 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
                     );
                 });
         }
+        Kind::Inspect => unreachable!("Properties uses a dedicated modal"),
         Kind::Attributes => {
             ui.checkbox(&mut flags[0], "Change read-only attribute");
             ui.add_enabled_ui(flags[0], |ui| {
@@ -3064,36 +3092,13 @@ fn combine_dialog(side: Side, other: &Path, parts: Vec<PathBuf>) -> Dialog {
     dialog
 }
 
-fn metadata_date(time: Option<std::time::SystemTime>) -> String {
+pub(super) fn metadata_date(time: Option<std::time::SystemTime>) -> String {
     time.map(|time| {
         chrono::DateTime::<chrono::Local>::from(time)
             .format("%Y-%m-%d %H:%M:%S")
             .to_string()
     })
     .unwrap_or_else(|| "—".into())
-}
-
-fn describe(entry: &Entry) -> String {
-    use std::fmt::Write;
-    let mut output = format!(
-        "{}\n{}\n\nType  {}\nPermissions  {}\nSize  {} bytes",
-        entry.name,
-        path_label(&entry.path),
-        entry.kind.label(),
-        entry.attributes,
-        entry.size
-    );
-    let _ = write!(
-        output,
-        "\nModified  {}\nCreated  {}\nAccessed  {}",
-        metadata_date(entry.modified),
-        metadata_date(entry.created),
-        metadata_date(entry.accessed)
-    );
-    if !entry.comment.is_empty() {
-        let _ = write!(output, "\nComment  {}", entry.comment);
-    }
-    output
 }
 
 #[cfg(test)]
