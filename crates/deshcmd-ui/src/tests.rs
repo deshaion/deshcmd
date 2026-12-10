@@ -794,6 +794,164 @@ fn panel_navigation_and_preview_shortcuts() {
 }
 
 #[test]
+fn path_editor_completes_folders_with_tab_enter_and_mouse() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let current = root.join("current");
+    let target = root.join("target");
+    let first = target.join("Project A");
+    let second = target.join("Project B");
+    let nested = first.join("Reports");
+    std::fs::create_dir(&current).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(&second).unwrap();
+
+    let ctx = egui::Context::default();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &creation,
+        Box::new(TestDesktop::default()),
+        root,
+        [current.clone(), current.clone()],
+        true,
+    );
+    settle(&mut app);
+    let mut frame = eframe::Frame::_new_kittest();
+    let draw = |app: &mut App, frame: &mut eframe::Frame, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280., 800.))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui, frame),
+        );
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let press = |key, modifiers| {
+        [true, false]
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .into()
+    };
+    let find_suggestion = |app: &mut App, frame: &mut eframe::Frame, name| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(center) =
+                draw(app, frame, vec![])
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == name => {
+                            Some(text.pos + text.galley.size() / 2.)
+                        }
+                        _ => None,
+                    })
+            {
+                return center;
+            }
+            assert!(Instant::now() < deadline, "missing suggestion {name}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let side = Side::Left;
+    let plain = egui::Modifiers::NONE;
+    let id = panes::path_id(side);
+    let prefix = format!(
+        "{}{sep}Pro",
+        path_label(&target),
+        sep = std::path::MAIN_SEPARATOR
+    );
+    let enter_path = |app: &mut App, frame: &mut eframe::Frame| {
+        draw(app, frame, press(Key::L, egui::Modifiers::COMMAND));
+        draw(app, frame, press(Key::A, egui::Modifiers::COMMAND));
+        draw(app, frame, vec![egui::Event::Text(prefix.clone())]);
+    };
+    let assert_popup_alignment = |app: &mut App, frame: &mut eframe::Frame, index| {
+        let shapes = draw(app, frame, vec![]);
+        let caret_x = shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == prefix => Some(
+                    text.pos.x
+                        + text
+                            .galley
+                            .pos_from_cursor(egui::text::CCursor::new(index))
+                            .left(),
+                ),
+                _ => None,
+            })
+            .unwrap();
+        let edit = ctx.read_response(id).unwrap();
+        let popup = ctx
+            .read_response(egui::Popup::default_response_id(&edit))
+            .unwrap();
+        assert!(
+            (popup.rect.left() - caret_x).abs() <= 1.,
+            "suggestions start at {}, caret is at {caret_x}",
+            popup.rect.left(),
+        );
+        assert!(popup.rect.top() >= edit.rect.bottom());
+    };
+
+    enter_path(&mut app, &mut frame);
+    find_suggestion(&mut app, &mut frame, "Project B");
+    let end = prefix.chars().count();
+    assert_popup_alignment(&mut app, &mut frame, end);
+    draw(&mut app, &mut frame, press(Key::ArrowLeft, plain));
+    assert_popup_alignment(&mut app, &mut frame, end - 1);
+    draw(&mut app, &mut frame, press(Key::Tab, plain));
+    assert!(ctx.memory(|memory| memory.has_focus(id)));
+    assert_eq!(app.engine.settings.active, side);
+    assert_eq!(app.engine.tab(side).base(), current);
+    draw(&mut app, &mut frame, vec![egui::Event::Text("Rep".into())]);
+    find_suggestion(&mut app, &mut frame, "Reports");
+    draw(&mut app, &mut frame, press(Key::ArrowDown, plain));
+    draw(&mut app, &mut frame, press(Key::Enter, plain));
+    settle(&mut app);
+    assert_eq!(app.engine.tab(side).base(), nested);
+
+    let marked = nested.join("keep.txt");
+    std::fs::write(&marked, "").unwrap();
+    app.engine.dispatch(Command::Refresh);
+    settle(&mut app);
+    app.engine.dispatch(Command::MarkAll(side));
+    assert!(app.engine.tab(side).is_marked(&marked));
+    enter_path(&mut app, &mut frame);
+    find_suggestion(&mut app, &mut frame, "Project A");
+    draw(&mut app, &mut frame, press(Key::Escape, plain));
+    assert!(!ctx.memory(|memory| memory.has_focus(id)));
+    assert_eq!(app.engine.tab(side).base(), nested);
+    assert!(app.engine.tab(side).is_marked(&marked));
+
+    enter_path(&mut app, &mut frame);
+    let pos = find_suggestion(&mut app, &mut frame, "Project B");
+    draw(&mut app, &mut frame, vec![egui::Event::PointerMoved(pos)]);
+    for pressed in [true, false] {
+        draw(
+            &mut app,
+            &mut frame,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: plain,
+            }],
+        );
+    }
+    assert!(ctx.memory(|memory| memory.has_focus(id)));
+    assert_eq!(app.engine.tab(side).base(), nested);
+    draw(&mut app, &mut frame, press(Key::Enter, plain));
+    settle(&mut app);
+    assert_eq!(app.engine.tab(side).base(), second);
+}
+
+#[test]
 fn held_delete_shortcuts_only_dispatch_on_the_initial_press() {
     let fixture = tempfile::tempdir().unwrap();
     let path = fixture.path().to_owned();

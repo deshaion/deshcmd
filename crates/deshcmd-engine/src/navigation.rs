@@ -86,6 +86,71 @@ fn validate_path(path: &Path, cancel: &Cancellation) -> io::Result<Location> {
     )))
 }
 
+fn resolve_path(base: &Path, home: &Path, path: &Path) -> PathBuf {
+    if path == Path::new("~") {
+        home.to_owned()
+    } else if let Ok(suffix) = path.strip_prefix("~/") {
+        home.join(suffix)
+    } else {
+        base.join(path)
+    }
+}
+
+/// Complete the last component of a local directory path, keeping its typed
+/// parent and appending a separator so the next component can be entered.
+pub fn complete_directory_path(
+    base: &Path,
+    home: &Path,
+    input: &str,
+    cancel: &Cancellation,
+) -> io::Result<Vec<String>> {
+    const LIMIT: usize = 8;
+    let input = input.trim_start();
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let split = input.rfind(std::path::is_separator).map_or(0, |i| i + 1);
+    let (parent, prefix) = input.split_at(split);
+    let separator = parent
+        .chars()
+        .next_back()
+        .unwrap_or(std::path::MAIN_SEPARATOR);
+    let directory = resolve_path(base, home, Path::new(parent));
+    let folded_prefix = cfg!(windows).then(|| prefix.to_lowercase());
+
+    cancel.check()?;
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
+        cancel.check()?;
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !folded_prefix.as_ref().map_or_else(
+            || name.starts_with(prefix),
+            |prefix| name.to_lowercase().starts_with(prefix),
+        ) || name.contains(['\r', '\n'])
+        {
+            continue;
+        }
+        let index = matches.partition_point(|item: &String| item.as_str() < name);
+        if index == LIMIT
+            || !entry
+                .file_type()
+                .is_ok_and(|kind| kind.is_dir() || kind.is_symlink() && entry.path().is_dir())
+        {
+            continue;
+        }
+        if matches.len() == LIMIT {
+            matches.pop();
+        }
+        matches.insert(index, name.to_owned());
+    }
+    Ok(matches
+        .into_iter()
+        .map(|name| format!("{parent}{name}{separator}"))
+        .collect())
+}
+
 impl Engine {
     /// Install a startup directory already resolved by a filesystem worker.
     pub fn apply_initial_directory(&mut self, side: Side, path: PathBuf) {
@@ -119,13 +184,7 @@ impl Engine {
     }
 
     fn resolve_path(&self, side: Side, path: &Path) -> PathBuf {
-        if path == Path::new("~") {
-            self.home.clone()
-        } else if let Ok(suffix) = path.strip_prefix("~/") {
-            self.home.join(suffix)
-        } else {
-            self.tab(side).base().join(path)
-        }
+        resolve_path(self.tab(side).base(), &self.home, path)
     }
 
     fn capture_peer(&self, side: Side, path: Option<PathBuf>) -> Peer {
@@ -941,5 +1000,62 @@ mod tests {
             wait(&mut engine, |e| !e.tab(side).busy());
             assert_eq!(engine.tab(side).base(), if valid { next } else { root });
         }
+    }
+
+    #[test]
+    fn path_completion_resolves_parents_and_returns_only_matching_folders() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let base = root.join("base");
+        let home = root.join("home");
+        let folder = home.join("reports");
+        std::fs::create_dir_all(folder.join("April notes")).unwrap();
+        std::fs::create_dir(folder.join("August")).unwrap();
+        std::fs::write(folder.join("April.txt"), "").unwrap();
+        std::fs::create_dir(&base).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(folder.join("April notes"), folder.join("April link")).unwrap();
+
+        let cancel = Cancellation::default();
+        let absolute = format!(
+            "{}{sep}Ap",
+            crate::path_label(&folder),
+            sep = std::path::MAIN_SEPARATOR
+        );
+        for input in [absolute.as_str(), "~/reports/Ap", "../home/reports/Ap"] {
+            let matches = complete_directory_path(&base, &home, input, &cancel).unwrap();
+            let (parent, _) = input.rsplit_once(std::path::is_separator).unwrap();
+            let separator = input
+                .chars()
+                .rev()
+                .find(|&ch| std::path::is_separator(ch))
+                .unwrap();
+            let expected = format!("{parent}{separator}April notes{separator}");
+            assert_eq!(matches.last(), Some(&expected));
+            #[cfg(unix)]
+            assert_eq!(matches, [format!("{parent}/April link/"), expected]);
+            #[cfg(not(unix))]
+            assert_eq!(matches, [expected]);
+        }
+
+        for i in (0..12).rev() {
+            std::fs::create_dir(base.join(format!("item-{i:02}"))).unwrap();
+        }
+        let matches = complete_directory_path(&base, &home, "item-", &cancel).unwrap();
+        assert_eq!(matches.len(), 8);
+        assert_eq!(matches[7], format!("item-07{}", std::path::MAIN_SEPARATOR));
+        assert!(
+            complete_directory_path(&base, &home, "other", &cancel)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(complete_directory_path(&base, &home, "missing/other", &cancel).is_err());
+        cancel.cancel();
+        assert_eq!(
+            complete_directory_path(&base, &home, "item-", &cancel)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 }

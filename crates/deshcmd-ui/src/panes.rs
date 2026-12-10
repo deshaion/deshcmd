@@ -14,6 +14,7 @@ use crate::dialogs::{self, Tool};
 use crate::folder_sizes::FolderSizes;
 use crate::loading::{pending_since, spinner_ready};
 use crate::open_with;
+use crate::path_completion::PathCompletion;
 use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews, QUICK_PIXELS};
 use crate::text_preview::{LargeTextView, TextPreviewStyle, show_text};
 use crate::{Action, child, path_label, theme::*};
@@ -35,6 +36,7 @@ pub(crate) struct PanelUi {
     tab_id: u64,
     base: PathBuf,
     path_draft: String,
+    path_completion: PathCompletion,
     filter: String,
     last_filter: String,
     pub(crate) filter_panel: FilterPanelState,
@@ -85,6 +87,7 @@ impl PanelUi {
     pub fn focus_filter(&mut self) {
         self.editing_path = false;
         self.request_path = false;
+        self.path_completion.clear();
         if self.filter_panel == FilterPanelState::Hidden {
             self.filter_panel = FilterPanelState::Temporary;
         }
@@ -186,6 +189,9 @@ impl PanelUi {
             body
         };
         if let Some(selection) = preview {
+            if self.editing_path {
+                self.path_completion.clear();
+            }
             self.preview_text_id = show_preview(
                 root,
                 rect,
@@ -202,6 +208,7 @@ impl PanelUi {
         self.folder_sizes.update(root.ctx(), tab);
         let display_path = tab.location().display_path();
         if self.tab_id != tab.id || self.base != display_path {
+            self.path_completion.clear();
             self.tab_id = tab.id;
             self.path_draft = path_label(&display_path);
             self.base = display_path;
@@ -704,23 +711,43 @@ impl PanelUi {
         );
         path_ui.spacing_mut().item_spacing.x = 1.;
         if self.editing_path {
-            let edit = path_ui.add_sized(
+            let id = path_id(side);
+            self.path_completion.poll();
+            let completion = self.path_completion.keyboard(root.ctx(), id);
+            let field = path_ui.allocate_ui_with_layout(
                 path_ui_rect.size(),
-                egui::TextEdit::singleline(&mut self.path_draft)
-                    .id(path_id(side))
-                    .frame(egui::Frame::NONE)
-                    .align(Align2::LEFT_CENTER)
-                    .font(egui::TextStyle::Monospace),
+                Layout::centered_and_justified(path_ui.layout().main_dir()),
+                |ui| {
+                    egui::TextEdit::singleline(&mut self.path_draft)
+                        .id(id)
+                        .event_filter(egui::EventFilter {
+                            tab: self.path_completion.available(),
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        })
+                        .frame(egui::Frame::NONE)
+                        .align(Align2::LEFT_CENTER)
+                        .font(egui::TextStyle::Monospace)
+                        .show(ui)
+                },
             );
+            let field = field.inner;
+            let edit = &field.response;
             if self.request_path {
                 edit.request_focus();
                 self.request_path = false;
             } else if (edit.has_focus() || edit.lost_focus())
                 && root.input(|input| input.key_pressed(egui::Key::Enter))
             {
-                let input = dialogs::path_input_text(&self.path_draft);
+                let draft = self
+                    .path_completion
+                    .selected()
+                    .filter(|_| !edit.changed())
+                    .unwrap_or(&self.path_draft);
+                let input = dialogs::path_input_text(draft);
                 if !input.is_empty() {
-                    let path = if self.path_draft == path_label(&self.base) {
+                    let path = if draft == path_label(&self.base) {
                         self.base.clone()
                     } else {
                         PathBuf::from(input)
@@ -729,12 +756,38 @@ impl PanelUi {
                 }
                 edit.surrender_focus();
                 self.editing_path = false;
-            } else if !edit.has_focus()
-                || edit.clicked_elsewhere()
-                || root.input(|input| input.key_pressed(egui::Key::Escape))
-            {
-                edit.surrender_focus();
-                self.editing_path = false;
+                self.path_completion.clear();
+            } else {
+                if edit.changed() {
+                    self.path_completion
+                        .request(root.ctx(), tab.base(), home, &self.path_draft);
+                }
+                let escape = root.input(|input| input.key_pressed(egui::Key::Escape));
+                let completion = if escape {
+                    None
+                } else {
+                    completion
+                        .filter(|_| !edit.changed())
+                        .or_else(|| self.path_completion.popup(&field))
+                };
+                if let Some(path) = completion {
+                    self.path_draft = path;
+                    if let Some(mut state) = egui::TextEdit::load_state(root.ctx(), id) {
+                        let end = egui::text::CCursor::new(self.path_draft.chars().count());
+                        state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                        egui::TextEdit::store_state(root.ctx(), id, state);
+                    }
+                    edit.request_focus();
+                    self.path_completion
+                        .request(root.ctx(), tab.base(), home, &self.path_draft);
+                    root.ctx().request_repaint();
+                } else if escape || !edit.has_focus() || edit.clicked_elsewhere() {
+                    edit.surrender_focus();
+                    self.editing_path = false;
+                    self.path_completion.clear();
+                }
             }
         } else {
             let display_path = tab.location().display_path();

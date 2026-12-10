@@ -34,6 +34,7 @@ pub use listing::{
     Column, Entry, Kind, Location, MatchOptions, Preview, Sort, TEXT_PREVIEW_BYTES, View, preview,
     preview_cancellable,
 };
+pub use navigation::complete_directory_path;
 pub use open_with::OpenWithCommand;
 use operation_queue::Access;
 pub use operation_queue::{JobOptions, MAX_PARALLEL_WORKERS, OperationQueue};
