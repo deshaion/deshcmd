@@ -48,6 +48,7 @@ enum Page {
     TextPreview,
     Navigation,
     Operations,
+    Transfers,
     Confirmations,
     Visibility,
     Sorting,
@@ -63,6 +64,7 @@ impl Page {
             Self::TextPreview => "Text Preview",
             Self::Navigation => "Navigation",
             Self::Operations => "Queue",
+            Self::Transfers => "Transfers",
             Self::Confirmations => "Confirmations",
             Self::Visibility => "Visibility",
             Self::Sorting => "Sorting",
@@ -97,7 +99,12 @@ impl Preferences {
             ("Workspace", &[Page::Navigation][..]),
             (
                 "File operations",
-                &[Page::Operations, Page::Confirmations, Page::OpenWith][..],
+                &[
+                    Page::Operations,
+                    Page::Transfers,
+                    Page::Confirmations,
+                    Page::OpenWith,
+                ][..],
             ),
             (
                 "File lists",
@@ -213,6 +220,12 @@ impl Preferences {
                     1..=MAX_PARALLEL_WORKERS,
                 ).text("Parallel workers"))
                     .on_hover_text("Limits bulk jobs in the parallel queue. Folder and empty-file creation have a reserved slot.");
+            }
+            Page::Transfers => {
+                ui.checkbox(
+                    &mut self.workspace.select_transfer_name,
+                    "Select the destination name when opening Copy or Move",
+                );
             }
             Page::Confirmations => {
                 ui.checkbox(
@@ -425,6 +438,7 @@ impl App {
         settings.auto_refresh = draft.auto_refresh;
         settings.double_click_new_tab = draft.double_click_new_tab;
         settings.parallel_workers = draft.parallel_workers.clamp(1, MAX_PARALLEL_WORKERS);
+        settings.select_transfer_name = draft.select_transfer_name;
         settings.confirm_trash = draft.confirm_trash;
         settings.confirm_delete = draft.confirm_delete;
         settings.show_modified_time = draft.show_modified_time;
@@ -536,6 +550,30 @@ mod tests {
         let restored: Settings =
             serde_json::from_str(&serde_json::to_string(&app.engine.snapshot()).unwrap()).unwrap();
         assert!(!restored.confirm_trash && restored.confirm_delete);
+    }
+
+    #[test]
+    fn transfer_name_selection_defaults_on_and_can_be_disabled() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().to_owned();
+        let ctx = egui::Context::default();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &creation,
+            Box::new(TestDesktop::default()),
+            path.clone(),
+            [path.clone(), path],
+            true,
+        );
+        let older_settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(older_settings.select_transfer_name);
+        app.open_settings(&ctx);
+        let mut draft = app.preferences.take().unwrap();
+        draft.workspace.select_transfer_name = false;
+        app.save_settings(&draft, &ctx).unwrap();
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&app.engine.snapshot()).unwrap()).unwrap();
+        assert!(!restored.select_transfer_name);
     }
 
     #[test]
