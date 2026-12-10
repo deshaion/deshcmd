@@ -2,6 +2,7 @@ mod archives;
 mod changes;
 mod listing;
 mod navigation;
+mod open_with;
 mod operations;
 #[cfg(feature = "perf")]
 mod perf;
@@ -31,6 +32,7 @@ pub use listing::{
     Column, Entry, Kind, Location, MatchOptions, Preview, Sort, TEXT_PREVIEW_BYTES, View, preview,
     preview_cancellable,
 };
+pub use open_with::OpenWithCommand;
 pub use operations::{
     Algorithm, Collision, Conflict, ConflictMetadata, JobPaths, ManifestConflict, ManifestMode,
     Operation, Progress, TransferOptions, VerificationProgress,
@@ -111,6 +113,7 @@ pub struct Settings {
     pub panes: [SavedPane; 2],
     pub bookmarks: Vec<Bookmark>,
     pub favorites: Vec<Favorite>,
+    pub open_with_commands: Vec<OpenWithCommand>,
     pub stacked: bool,
     pub split: f32,
     pub linked: bool,
@@ -134,6 +137,7 @@ impl Default for Settings {
             panes: Default::default(),
             bookmarks: Vec::new(),
             favorites: Vec::new(),
+            open_with_commands: Vec::new(),
             stacked: false,
             split: 0.5,
             linked: false,

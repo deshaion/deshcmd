@@ -3,6 +3,7 @@ mod dialogs;
 mod find_files;
 mod folder_sizes;
 mod loading;
+mod open_with;
 mod panes;
 mod previews;
 mod probes;
@@ -81,6 +82,9 @@ pub trait Desktop {
         Err("Standalone updates are unavailable".into())
     }
     fn open(&mut self, path: &Path) -> Result<(), String>;
+    fn open_with(&self) -> Option<OpenWithDesktop> {
+        None
+    }
     fn open_terminal(&mut self, directory: &Path) -> Result<(), String>;
     #[cfg(any(target_os = "linux", windows))]
     fn install_menu_entry(&mut self) -> Result<(), String> {
@@ -104,10 +108,14 @@ pub trait Desktop {
     fn shortcut(&mut self, target: &Path, source: &Path) -> Result<(), String>;
 }
 
+pub use open_with::{OpenWithApplication, OpenWithDesktop, OpenWithSystemChooser};
+
 enum Action {
     Command(Command),
     Tool(Side, Tool),
     Open(Side, Entry, bool),
+    OpenWithShortcut(Side, PathBuf),
+    LaunchOpenWith(PathBuf, open_with::Choice),
     Drop {
         side: Side,
         paths: Vec<PathBuf>,
@@ -167,6 +175,7 @@ pub struct App {
     dialog: Option<Dialog>,
     find_files: find_files::FindFiles,
     preferences: Option<settings::Preferences>,
+    open_with: open_with::Menu,
     places: std::sync::Arc<Vec<Place>>,
     read_places: fn() -> Vec<Place>,
     places_cache: probes::ReadCache<(), Vec<Place>>,
@@ -240,6 +249,7 @@ impl App {
             engine,
             places: Default::default(),
             read_places: desktop.places_reader(),
+            open_with: open_with::Menu::new(&context.egui_ctx, desktop.open_with()),
             desktop,
             interface: Interface {
                 tree,
@@ -371,6 +381,14 @@ impl App {
                 self.engine.dispatch(command);
             }
             Action::Tool(side, tool) => self.invoke(side, tool, ctx),
+            Action::OpenWithShortcut(side, path) => {
+                self.open_with.shortcut = Some((side, path));
+                self.interface.focus_scroll = Some(side);
+            }
+            Action::LaunchOpenWith(path, open_with::Choice::AddCommand) => {
+                self.open_command_settings(ctx, path.extension().and_then(std::ffi::OsStr::to_str));
+            }
+            Action::LaunchOpenWith(path, choice) => self.open_with.launch(path, choice),
             Action::Open(side, entry, background) => {
                 self.engine.keep_provisional_focus(side);
                 if entry.archive.is_some() && !entry.is_dir() {
@@ -1488,7 +1506,14 @@ impl App {
                 engine::Select::Toggle,
             )));
         }
-        if just(Key::Enter)
+        if exact(egui::Modifiers::SHIFT, Key::Enter) {
+            if let Some(entry) = self.engine.tab(side).current()
+                && !entry.is_dir()
+                && entry.archive.is_none()
+            {
+                actions.push(Action::OpenWithShortcut(side, entry.path.clone()));
+            }
+        } else if just(Key::Enter)
             && let Some(entry) = self.engine.tab(side).current().cloned()
         {
             actions.push(Action::Open(side, entry, false));
@@ -1569,6 +1594,7 @@ impl App {
                             ),
                             ("Alt + 1–9", "Switch to tab"),
                             ("Enter", "Open focused item"),
+                            ("Shift + Enter", "Open focused file with a chosen app"),
                             ("Up / Down · Space", "Move focus · toggle mark"),
                             ("Shift + Up / Down", "Extend selection"),
                             ("Ctrl + A / I", "Mark all or invert marks"),
@@ -1771,6 +1797,8 @@ impl App {
                 show_modified_time: self.engine.settings.show_modified_time,
                 double_click_new_tab: self.engine.settings.double_click_new_tab,
                 show_file_tooltips: !self.interface.hide_file_tooltips,
+                open_with: &mut self.open_with,
+                open_with_commands: &self.engine.settings.open_with_commands,
                 reveal_cursor: self.interface.focus_scroll == Some(side) || cursor_restored,
                 history_preview: self.engine.history_preview(side),
                 pending_jobs: &pending_jobs,
@@ -1785,6 +1813,7 @@ impl App {
             );
         }
         self.previews.finish_frame();
+        self.open_with.shortcut = None;
         self.interface.focus_scroll = None;
         let dropped = ui.ctx().input(|input| {
             input
@@ -1924,6 +1953,9 @@ impl eframe::App for App {
         self.spaces.poll();
         self.tree_folders.poll();
         self.poll_dialog_reads(ctx);
+        if let Some(error) = self.open_with.poll() {
+            self.notice(error);
+        }
         if self
             .interface
             .notice
