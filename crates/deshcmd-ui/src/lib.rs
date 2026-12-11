@@ -427,6 +427,7 @@ impl App {
                 destination,
                 moving,
             } => {
+                self.cancel_dialog_read();
                 if let Some(archive) = destination
                     .ancestors()
                     .find(|path| path.is_file() && engine::is_archive(path))
@@ -440,8 +441,7 @@ impl App {
                         self.dialog = Some(Dialog::pack(side, paths, archive, folder));
                     }
                 } else {
-                    self.dialog =
-                        Some(Dialog::transfer(side, paths, destination, moving).with_target(side));
+                    self.open_transfer(side, side, paths, destination, moving);
                 }
             }
             Action::Path(side, path) => self.engine.dispatch(Command::Navigate {

@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use deshcmd_engine::{
@@ -120,6 +121,7 @@ pub(crate) struct Dialog {
     options: TransferOptions,
     serial_queue: bool,
     wait_for_overlap: bool,
+    transfer_folder: bool,
     algorithm: Algorithm,
     manifest: ManifestMode,
     manifest_conflict: ManifestConflict,
@@ -156,6 +158,7 @@ impl Dialog {
             options: TransferOptions::default(),
             serial_queue: false,
             wait_for_overlap: false,
+            transfer_folder: false,
             algorithm: Algorithm::default(),
             manifest: ManifestMode::default(),
             manifest_conflict: ManifestConflict::default(),
@@ -178,7 +181,7 @@ impl Dialog {
             properties: None,
         }
     }
-    pub fn transfer(side: Side, paths: Vec<PathBuf>, destination: PathBuf, moving: bool) -> Self {
+    fn transfer(side: Side, paths: Vec<PathBuf>, destination: PathBuf, moving: bool) -> Self {
         let title = if moving { "Move files" } else { "Copy files" };
         let mut dialog = Self::new(
             Kind::Transfer,
@@ -187,9 +190,45 @@ impl Dialog {
             title,
             paths,
         );
-        dialog.set_primary_path(destination);
+        let target = match dialog.transfer_source().and_then(Path::file_name) {
+            Some(name) => destination.join(name),
+            None => destination,
+        };
+        dialog.set_primary_path(target);
         dialog.description = summarize(&dialog.paths);
         dialog
+    }
+
+    fn transfer_source(&self) -> Option<&Path> {
+        match self.paths.as_slice() {
+            [source] => Some(source),
+            _ => None,
+        }
+    }
+
+    fn transfer_destination(
+        &self,
+        base: &Path,
+        home: &Path,
+    ) -> Result<(PathBuf, Option<OsString>), String> {
+        let Some(source_name) = self.transfer_source().and_then(Path::file_name) else {
+            return Ok((self.primary_path_input(base, home)?, None));
+        };
+        let input = self.primary.as_str();
+        let target = match &self.primary_path {
+            Some(path) if input == path_label(path) => path.clone(),
+            _ if input.trim().is_empty() => return Err("Enter a path".into()),
+            _ => resolve_input_path(base, home, Path::new(input)),
+        };
+        let last = input.rsplit(std::path::is_separator).next();
+        if matches!(last, Some("" | "." | "..")) || input == "~" {
+            return Ok((target, None));
+        }
+        let Some((folder, name)) = target.parent().zip(target.file_name()) else {
+            return Ok((target, None));
+        };
+        let renamed = (source_name != name).then(|| name.to_os_string());
+        Ok((folder.to_path_buf(), renamed))
     }
 
     fn set_primary_path(&mut self, path: PathBuf) {
@@ -228,11 +267,6 @@ impl Dialog {
                 .then(|| path(&self.description, 1))
                 .transpose()?,
         ))
-    }
-
-    pub fn with_target(mut self, target: Side) -> Self {
-        self.target_hint = Some(target);
-        self
     }
 
     pub fn pack(side: Side, paths: Vec<PathBuf>, archive: &Path, folder: &Path) -> Self {
@@ -563,6 +597,44 @@ fn details_text(
 }
 
 impl App {
+    pub(crate) fn open_transfer(
+        &mut self,
+        side: Side,
+        target: Side,
+        paths: Vec<PathBuf>,
+        destination: PathBuf,
+        moving: bool,
+    ) {
+        let mut dialog = Dialog::transfer(side, paths, destination, moving);
+        dialog.target_hint = Some(target);
+        if let Some(source) = dialog.transfer_source()
+            && source.extension().is_some()
+            && self.engine.settings.select_transfer_name
+        {
+            let folder = [side, side.other()].into_iter().find_map(|side| {
+                let tab = self.engine.tab(side);
+                let position = tab.visible_position(source)?;
+                tab.visible_entry(position).map(Entry::is_dir)
+            });
+            if let Some(folder) = folder {
+                dialog.transfer_folder = folder;
+            } else {
+                let source = source.to_path_buf();
+                self.read_for_tab(
+                    side,
+                    move || source.is_dir(),
+                    move |app, ctx, folder| {
+                        dialog.transfer_folder = folder;
+                        app.dialog = Some(dialog);
+                        ctx.request_repaint();
+                    },
+                );
+                return;
+            }
+        }
+        self.dialog = Some(dialog);
+    }
+
     pub(crate) fn invoke(&mut self, side: Side, tool: Tool, ctx: &egui::Context) {
         self.cancel_dialog_read();
         if matches!(tool, Tool::FindFiles) {
@@ -806,23 +878,21 @@ impl App {
                 self.notice(message);
                 None
             }
-            Tool::Copy | Tool::CopyHere | Tool::Move if tab.has_operands() => Some(
-                Dialog::transfer(
-                    side,
-                    tab.operands(),
-                    if matches!(tool, Tool::CopyHere) {
-                        base
-                    } else {
-                        other
-                    },
-                    matches!(tool, Tool::Move),
-                )
-                .with_target(if matches!(tool, Tool::CopyHere) {
-                    side
+            Tool::Copy | Tool::CopyHere | Tool::Move if tab.has_operands() => {
+                let (target, destination) = if matches!(tool, Tool::CopyHere) {
+                    (side, base)
                 } else {
-                    side.other()
-                }),
-            ),
+                    (side.other(), other)
+                };
+                self.open_transfer(
+                    side,
+                    target,
+                    tab.operands(),
+                    destination,
+                    matches!(tool, Tool::Move),
+                );
+                None
+            }
             Tool::Copy | Tool::CopyHere | Tool::Move => {
                 self.notice(empty());
                 None
@@ -1128,10 +1198,10 @@ impl App {
                 };
                 if paths.is_empty() {
                     self.notice("Clipboard does not contain files");
-                    None
                 } else {
-                    Some(Dialog::transfer(side, paths, base, moving).with_target(side))
+                    self.open_transfer(side, side, paths, base, moving);
                 }
+                None
             }
             Tool::CopyNames
             | Tool::CopyPaths
@@ -1423,7 +1493,25 @@ impl App {
         let validating = dialog.validating.is_some();
         let mut outcome = Outcome::None;
         let title = dialog.title.clone();
-        let response = egui::Modal::new(Id::unique("deshcmd-operation-modal")).show(ctx, |ui| {
+        let modal = egui::Modal::new(Id::unique("deshcmd-operation-modal"));
+        let transfer_frame = (dialog.kind == Kind::Transfer)
+            .then(|| egui::Frame::popup(&ctx.global_style()).inner_margin(16.));
+        let modal = match transfer_frame {
+            Some(frame) => modal.frame(frame),
+            None => modal,
+        };
+        let response = modal.show(ctx, |ui| {
+            if let Some(frame) = transfer_frame {
+                let available = ctx.content_rect().size() - frame.total_margin().sum();
+                draw_transfer(
+                    ui,
+                    &mut dialog,
+                    available,
+                    self.engine.settings.select_transfer_name,
+                    &mut outcome,
+                );
+                return;
+            }
             ui.set_width(475.);
             ui.horizontal(|ui| {
                 ui.label(label(&title, 21., TEXT).strong());
@@ -1444,23 +1532,11 @@ impl App {
             } else {
                 ui.add_enabled_ui(!validating, |ui| {
                     draw_fields(ui, &mut dialog, &mut outcome);
-                    if matches!(
-                        dialog.kind,
-                        Kind::Transfer | Kind::Verify | Kind::VerifyManifests
-                    ) {
+                    if matches!(dialog.kind, Kind::Verify | Kind::VerifyManifests) {
                         ui.checkbox(&mut dialog.serial_queue, "Use serial queue")
                             .on_hover_text(
                                 "Run in order with other serial jobs. Parallel jobs can still run.",
                             );
-                    }
-                    if dialog.kind == Kind::Transfer {
-                        ui.checkbox(
-                            &mut dialog.wait_for_overlap,
-                            "Wait for overlapping active jobs",
-                        )
-                        .on_hover_text(
-                            "Check both queues before starting. Later jobs can still overlap.",
-                        );
                     }
                 });
                 if validating {
@@ -1481,7 +1557,7 @@ impl App {
                     dialog.criteria = MatchOptions::filename("");
                     outcome = Outcome::Submit(false);
                 }
-                if matches!(dialog.kind, Kind::Transfer | Kind::Pack | Kind::Unpack)
+                if matches!(dialog.kind, Kind::Pack | Kind::Unpack)
                     && ui
                         .button("Queue paused")
                         .on_hover_text("Add this operation and start it later from the queue")
@@ -1500,8 +1576,6 @@ impl App {
                         Kind::TestArchive => "Test",
                         Kind::UnlockArchive => "Unlock",
                         Kind::Wipe => "Overwrite and delete",
-                        Kind::Transfer if matches!(dialog.tool, Tool::Move) => "Move",
-                        Kind::Transfer => "Copy",
                         Kind::Hash => "Calculate",
                         Kind::Verify | Kind::VerifyManifests => "Verify",
                         Kind::Eject => "Unmount",
@@ -1881,7 +1955,15 @@ impl App {
         let side = dialog.side;
         let tab = self.engine.tab(side);
         let (paths, message) = match dialog.kind {
-            Kind::Transfer | Kind::Split => (
+            Kind::Transfer => (
+                vec![
+                    dialog
+                        .transfer_destination(tab.base(), &self.engine.home)?
+                        .0,
+                ],
+                "Choose an existing destination folder",
+            ),
+            Kind::Split => (
                 vec![dialog.primary_path_input(tab.base(), &self.engine.home)?],
                 "Choose an existing destination folder",
             ),
@@ -2084,12 +2166,15 @@ impl App {
                 _ => unreachable!(),
             },
             Kind::Transfer => {
-                let destination = path_input()?;
+                let (destination, destination_name) =
+                    dialog.transfer_destination(base, &self.engine.home)?;
+                let mut options = options.clone();
+                options.destination_name = destination_name;
                 queue(Operation::Transfer {
                     paths: paths.clone(),
                     destination,
                     moving: matches!(tool, Tool::Move),
-                    options: options.clone(),
+                    options,
                 })
             }
             Kind::Delete | Kind::Wipe => {
@@ -2244,21 +2329,331 @@ enum Outcome {
     Favorite(usize, bool),
 }
 
+fn draw_transfer(
+    ui: &mut Ui,
+    dialog: &mut Dialog,
+    available: egui::Vec2,
+    select_name: bool,
+    outcome: &mut Outcome,
+) {
+    let moving = matches!(dialog.tool, Tool::Move);
+    let (action, icon) = if moving {
+        ("Move", Icon::Move)
+    } else {
+        ("Copy", Icon::Copy)
+    };
+    let validating = dialog.validating.is_some();
+    ui.set_width(available.x.clamp(1., 600.));
+    let top = ui.next_widget_position().y;
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(32., 32.), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 8., ACCENT_DARK);
+        icon.draw(ui, rect.center(), 18., ACCENT);
+        ui.label(label(&dialog.title, 19., TEXT).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if icon_button(ui, Icon::Close, "Close dialog", true).clicked() {
+                *outcome = Outcome::Close;
+            }
+            if validating {
+                ui.label(label("Checking destination…", 12., SUB));
+                ui.spinner();
+            }
+        });
+    });
+    ui.separator();
+    if let Some(error) = &dialog.error {
+        ui.label(label(error, 12., RED));
+    }
+
+    let footer_height = ui.spacing().interact_size.y.max(32.);
+    let body_height = available.y
+        - (ui.next_widget_position().y - top)
+        - footer_height
+        - ui.spacing().item_spacing.y;
+    egui::ScrollArea::vertical()
+        .id_salt("transfer-form")
+        .max_height(body_height.max(0.))
+        .min_scrolled_height(0.)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add_enabled_ui(!validating, |ui| {
+                draw_transfer_fields(ui, dialog, select_name, outcome)
+            });
+        });
+
+    ui.horizontal(|ui| {
+        ui.set_min_height(footer_height);
+        ui.add_enabled_ui(!validating, |ui| {
+            let width = ((ui.available_width() - 180.) / 2.).clamp(36., 160.);
+            transfer_collision(
+                ui,
+                "Files",
+                &mut dialog.options.collision,
+                width,
+                &[
+                    Collision::Ask,
+                    Collision::Skip,
+                    Collision::Replace,
+                    Collision::Newer,
+                    Collision::Larger,
+                    Collision::Smaller,
+                    Collision::RenameIncoming,
+                    Collision::RenameExisting,
+                    Collision::Append,
+                    Collision::Resume,
+                ],
+            );
+            transfer_collision(
+                ui,
+                "Folders",
+                &mut dialog.options.directory_collision,
+                width,
+                &[
+                    Collision::Ask,
+                    Collision::Skip,
+                    Collision::Merge,
+                    Collision::RenameIncoming,
+                    Collision::RenameExisting,
+                ],
+            );
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add_enabled_ui(!validating, |ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                let radius = |left, right| egui::CornerRadius {
+                    nw: left,
+                    sw: left,
+                    ne: right,
+                    se: right,
+                };
+                let primary = |text, corners| {
+                    egui::Button::new(label(text, 13., BASE).strong())
+                        .fill(ACCENT)
+                        .stroke(egui::Stroke::NONE)
+                        .min_size(egui::vec2(0., footer_height))
+                        .corner_radius(corners)
+                };
+                let menu = ui
+                    .add(primary("", radius(0, 7)).min_size(egui::vec2(30., footer_height)))
+                    .on_hover_text("Transfer actions");
+                menu.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, !validating, "Transfer actions")
+                });
+                let center = menu.rect.center();
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        center + egui::vec2(-4., -2.),
+                        center + egui::vec2(0., 2.),
+                        center + egui::vec2(4., -2.),
+                    ],
+                    egui::Stroke::new(1.5, BASE),
+                ));
+                let confirm = ui.add(primary(action, radius(7, 0)));
+                let divider = menu.rect.left_center();
+                ui.painter().line_segment(
+                    [divider - egui::vec2(0., 8.), divider + egui::vec2(0., 8.)],
+                    egui::Stroke::new(1., ACCENT_DARK),
+                );
+                if confirm.clicked() || matches!(outcome, Outcome::Submit(false)) {
+                    dialog.serial_queue = false;
+                    *outcome = Outcome::Submit(false);
+                }
+                egui::Popup::menu(&menu)
+                    .align(egui::RectAlign::TOP_END)
+                    .width(170.)
+                    .show(|ui| {
+                        for (name, description, serial, held) in [
+                            (action, "Start immediately", false, false),
+                            ("Add to queue", "Execute sequentially", true, false),
+                            ("Queue paused", "Start manually later", false, true),
+                        ] {
+                            let mut text = egui::text::LayoutJob::default();
+                            text.append(
+                                name,
+                                0.,
+                                egui::TextFormat::simple(egui::FontId::proportional(14.), TEXT),
+                            );
+                            text.append("\n", 0., egui::TextFormat::default());
+                            text.append(
+                                description,
+                                0.,
+                                egui::TextFormat::simple(egui::FontId::proportional(12.), SUB),
+                            );
+                            if ui.button(text).clicked() {
+                                dialog.serial_queue = serial;
+                                *outcome = Outcome::Submit(held);
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+            if ui.button("Cancel").clicked() {
+                *outcome = Outcome::Close;
+            }
+        });
+    });
+}
+
+fn draw_transfer_fields(
+    ui: &mut Ui,
+    dialog: &mut Dialog,
+    select_name: bool,
+    outcome: &mut Outcome,
+) {
+    ui.label(label("SOURCE", 11., SUB));
+    egui::Frame::new()
+        .fill(RAISED)
+        .corner_radius(8.)
+        .inner_margin(10.)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(egui::Label::new(&dialog.description).truncate())
+                .on_hover_text(&dialog.description);
+            let count = dialog.paths.len();
+            let noun = if count == 1 { "item" } else { "items" };
+            ui.label(label(format!("{count} {noun} selected"), 12., SUB));
+        });
+
+    let source = dialog.transfer_source();
+    ui.horizontal(|ui| {
+        let title = if source.is_some() {
+            "DESTINATION"
+        } else {
+            "DESTINATION FOLDER"
+        };
+        ui.label(label(title, 11., SUB));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(side) = dialog.target_hint {
+                ui.label(label(format!("{} panel", side.label()), 12., SUB));
+            }
+        });
+    });
+    let cursor_at = dialog.primary.chars().count();
+    let range = if std::mem::take(&mut dialog.focus) {
+        let mut range = cursor_at..cursor_at;
+        if select_name
+            && let Some(source) = dialog.transfer_source()
+            && let Some(name) = source.file_name()
+        {
+            let stem = if dialog.transfer_folder {
+                name
+            } else {
+                source.file_stem().unwrap_or(name)
+            };
+            let start = cursor_at - name.to_string_lossy().chars().count();
+            range = start..start + stem.to_string_lossy().chars().count();
+        }
+        Some(range)
+    } else {
+        None
+    };
+    let edit = ui.add(TextEdit::singleline(&mut dialog.primary).desired_width(f32::INFINITY));
+    if let Some(range) = range {
+        focus_text_input(ui.ctx(), &edit, range);
+    }
+    if edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+        *outcome = Outcome::Submit(false);
+    }
+
+    ui.separator();
+    egui::CollapsingHeader::new(label("Advanced options", 14., TEXT).strong()).show_unindented(
+        ui,
+        |ui| {
+            egui::Frame::new()
+                .fill(BASE)
+                .corner_radius(8.)
+                .inner_margin(10.)
+                .show(ui, |ui| {
+                    let options = &mut dialog.options;
+                    ui.label(label("INTEGRITY", 11., SUB));
+                    ui.checkbox(&mut options.verify, "Verify every copied file");
+                    ui.checkbox(&mut options.check_space, "Check free space");
+                    ui.checkbox(&mut options.preallocate, "Preallocate space for each file");
+                    ui.separator();
+                    ui.label(label("FILESYSTEM", 11., SUB));
+                    ui.checkbox(
+                        &mut options.preserve_metadata,
+                        "Preserve timestamps and permissions",
+                    );
+                    ui.checkbox(&mut options.follow_links, "Follow symbolic links");
+                    ui.checkbox(&mut options.adjust_links, "Adjust relative symbolic links");
+                    ui.checkbox(
+                        &mut options.reflink,
+                        "Try a filesystem clone before copying",
+                    );
+                    ui.checkbox(&mut options.omit_empty, "Omit newly created empty folders");
+                    ui.separator();
+                    ui.label(label("FILTER AND RENAME", 11., SUB));
+                    ui.label(label("Include file masks", 12., SUB));
+                    ui.add(
+                        TextEdit::singleline(&mut options.mask)
+                            .hint_text("*.txt; *.md; *.jpg")
+                            .desired_width(f32::INFINITY),
+                    );
+                    field(
+                        ui,
+                        "Rename mask for top-level items",
+                        &mut options.rename_mask,
+                        &mut false,
+                    );
+                    ui.separator();
+                    ui.label(label("SCHEDULING", 11., SUB));
+                    ui.checkbox(
+                        &mut dialog.wait_for_overlap,
+                        "Wait for overlapping active transfers",
+                    )
+                    .on_hover_text(
+                        "Check both queues before starting. Later jobs can still overlap.",
+                    );
+                });
+        },
+    );
+}
+
+fn transfer_collision(
+    ui: &mut Ui,
+    title: &str,
+    collision: &mut Collision,
+    width: f32,
+    choices: &[Collision],
+) {
+    let selected = format!("{title}: {}", collision_name(*collision));
+    egui::ComboBox::from_id_salt(title)
+        .width(width)
+        .truncate()
+        .selected_text(&selected)
+        .show_ui(ui, |ui| {
+            for &choice in choices {
+                ui.selectable_value(collision, choice, collision_name(choice));
+            }
+        })
+        .response
+        .on_hover_text(selected);
+}
+
 fn field(ui: &mut Ui, title: &str, value: &mut String, focus: &mut bool) {
     ui.label(label(title, 12., SUB).strong());
+    text_input(ui, value, focus);
+}
+
+fn text_input(ui: &mut Ui, value: &mut String, focus: &mut bool) -> egui::Response {
     let edit = ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
-    if *focus {
-        *focus = false;
-        edit.request_focus();
-        if let Some(mut state) = TextEdit::load_state(ui.ctx(), edit.id) {
-            state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(value.chars().count()),
-                )));
-            TextEdit::store_state(ui.ctx(), edit.id, state);
-        }
+    if std::mem::take(focus) {
+        focus_text_input(ui.ctx(), &edit, 0..value.chars().count());
+    }
+    edit
+}
+
+fn focus_text_input(ctx: &egui::Context, edit: &egui::Response, range: std::ops::Range<usize>) {
+    edit.request_focus();
+    if let Some(mut state) = TextEdit::load_state(ctx, edit.id) {
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(range.start),
+                egui::text::CCursor::new(range.end),
+            )));
+        TextEdit::store_state(ctx, edit.id, state);
     }
 }
 
@@ -2291,7 +2686,6 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
         primary_path,
         secondary,
         group,
-        options,
         algorithm: checksum,
         manifest,
         manifest_conflict,
@@ -2420,83 +2814,7 @@ fn draw_fields(ui: &mut Ui, dialog: &mut Dialog, outcome: &mut Outcome) {
                 *outcome = Outcome::Submit(false);
             }
         }
-        Kind::Transfer => {
-            field(ui, "Destination folder", primary, focus);
-            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                *outcome = Outcome::Submit(false);
-            }
-            if ui.small_button("Browse…").clicked() {
-                *outcome = Outcome::Browse;
-            }
-            ui.collapsing("Transfer options", |ui| {
-                ui.checkbox(&mut options.verify, "Verify every copied file");
-                ui.checkbox(&mut options.check_space, "Check free space");
-                ui.checkbox(&mut options.preallocate, "Preallocate space for each file");
-                ui.checkbox(
-                    &mut options.preserve_metadata,
-                    "Preserve timestamps and permissions",
-                );
-                ui.checkbox(&mut options.follow_links, "Follow symbolic links");
-                ui.checkbox(&mut options.adjust_links, "Adjust relative symbolic links");
-                ui.checkbox(
-                    &mut options.reflink,
-                    "Try a filesystem clone before copying",
-                );
-                ui.checkbox(&mut options.omit_empty, "Omit newly created empty folders");
-                let mut label_focus = false;
-                field(
-                    ui,
-                    "Include file masks separated by ;",
-                    &mut options.mask,
-                    &mut label_focus,
-                );
-                field(
-                    ui,
-                    "Rename mask for top-level items",
-                    &mut options.rename_mask,
-                    &mut label_focus,
-                );
-                egui::ComboBox::from_label("Existing file")
-                    .selected_text(collision_name(options.collision))
-                    .show_ui(ui, |ui| {
-                        for choice in [
-                            Collision::Ask,
-                            Collision::Skip,
-                            Collision::Replace,
-                            Collision::Newer,
-                            Collision::Larger,
-                            Collision::Smaller,
-                            Collision::RenameIncoming,
-                            Collision::RenameExisting,
-                            Collision::Append,
-                            Collision::Resume,
-                        ] {
-                            ui.selectable_value(
-                                &mut options.collision,
-                                choice,
-                                collision_name(choice),
-                            );
-                        }
-                    });
-                egui::ComboBox::from_label("Existing folder")
-                    .selected_text(collision_name(options.directory_collision))
-                    .show_ui(ui, |ui| {
-                        for choice in [
-                            Collision::Ask,
-                            Collision::Skip,
-                            Collision::Merge,
-                            Collision::RenameIncoming,
-                            Collision::RenameExisting,
-                        ] {
-                            ui.selectable_value(
-                                &mut options.directory_collision,
-                                choice,
-                                collision_name(choice),
-                            );
-                        }
-                    });
-            });
-        }
+        Kind::Transfer => unreachable!("Transfers use a dedicated layout"),
         Kind::Delete => {
             let text = if matches!(tool, Tool::Trash) {
                 "Items will be moved to the system Trash."
@@ -3047,14 +3365,17 @@ pub(crate) fn absolute_input(base: &Path, home: &Path, input: &str) -> Result<Pa
     if input.is_empty() {
         return Err("Enter a path".into());
     }
-    let path = Path::new(input);
-    Ok(if path == Path::new("~") {
+    Ok(resolve_input_path(base, home, Path::new(input)))
+}
+
+fn resolve_input_path(base: &Path, home: &Path, path: &Path) -> PathBuf {
+    if path == Path::new("~") {
         home.to_owned()
     } else if let Ok(relative) = path.strip_prefix("~/") {
         home.join(relative)
     } else {
         base.join(path)
-    })
+    }
 }
 
 pub(crate) fn path_input_text(input: &str) -> &str {

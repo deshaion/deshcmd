@@ -846,6 +846,52 @@ fn transfer_collision_choices_keep_the_expected_contents() {
 }
 
 #[test]
+fn single_transfer_destination_is_literal_and_cannot_escape_its_folder() {
+    let fixture = tempfile::tempdir().unwrap();
+    let source = fixture.path().join("original.txt");
+    let destination = fixture.path().join("destination");
+    fs::write(&source, "original").unwrap();
+    fs::create_dir(&destination).unwrap();
+    let transfer = |paths, name: &str| Operation::Transfer {
+        paths,
+        destination: destination.clone(),
+        moving: false,
+        options: TransferOptions {
+            rename_mask: "masked-*".into(),
+            destination_name: Some(name.into()),
+            ..Default::default()
+        },
+    };
+    let literal = if cfg!(windows) {
+        "renamed.txt"
+    } else {
+        "literal-*?.txt"
+    };
+    succeeded(transfer(vec![source.clone()], literal));
+    assert_eq!(
+        fs::read_to_string(destination.join(literal)).unwrap(),
+        "original"
+    );
+    for name in ["", ".", "..", "../outside", "child/name", "name/"] {
+        assert_eq!(
+            execute(transfer(vec![source.clone()], name))
+                .0
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(
+        execute(transfer(vec![source.clone(), source], "renamed.txt"))
+            .0
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+}
+
+#[test]
 fn transfer_rename_masks_and_fast_moves_respect_source_and_destination() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

@@ -83,12 +83,20 @@ impl Session {
     }
 
     fn dialog_frame(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.dialog_frame_at_height(events, 740.)
+    }
+
+    fn dialog_frame_at_height(
+        &mut self,
+        events: Vec<egui::Event>,
+        height: f32,
+    ) -> egui::FullOutput {
         self.app.poll_dialog_reads(&self.ctx);
         let mut output = self.ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1100., 740.),
+                    egui::vec2(1100., height),
                 )),
                 events,
                 ..Default::default()
@@ -121,12 +129,15 @@ impl Session {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn click_dialog_text(&mut self, name: &str) {
         self.find_dialog_text(name);
         // The modal may recenter one frame after its content changes height.
         self.dialog_frame(Vec::new());
         let pos = self.find_dialog_text(name);
+        self.click_dialog_at(pos);
+    }
+
+    fn click_dialog_at(&mut self, pos: egui::Pos2) {
         self.dialog_frame(vec![egui::Event::PointerMoved(pos)]);
         for pressed in [true, false] {
             self.dialog_frame(vec![egui::Event::PointerButton {
@@ -137,6 +148,173 @@ impl Session {
             }]);
         }
     }
+}
+
+#[test]
+fn transfer_actions_offer_immediate_serial_and_paused_submission() {
+    for (tool, action, choice, queue, paused) in [
+        (
+            Tool::Copy,
+            "Copy",
+            "Copy\nStart immediately",
+            OperationQueue::Parallel,
+            false,
+        ),
+        (
+            Tool::Move,
+            "Move",
+            "Add to queue\nExecute sequentially",
+            OperationQueue::Serial,
+            false,
+        ),
+        (
+            Tool::Copy,
+            "Copy",
+            "Queue paused\nStart manually later",
+            OperationQueue::Parallel,
+            true,
+        ),
+    ] {
+        let mut session = Session::new();
+        session.app.invoke(Side::Left, tool, &session.ctx);
+        session.find_dialog_text(action);
+        let action_pos = session.find_dialog_text(action);
+        assert!(session.app.engine.jobs.is_empty());
+        session.click_dialog_at(action_pos + egui::vec2(39., 0.));
+        session.find_dialog_text(&format!("{action}\nStart immediately"));
+        session.click_dialog_text(choice);
+        crate::tests::wait_for_dialog_read(&mut session.app, &session.ctx, |app| {
+            app.dialog.is_none()
+        });
+        let job = session.app.engine.jobs.last().unwrap();
+        assert_eq!(job.queue, queue);
+        assert_eq!(job.state == engine::JobState::Held, paused);
+    }
+}
+
+#[test]
+fn transfer_destination_enter_starts_the_primary_action() {
+    let mut session = Session::new();
+    session.app.invoke(Side::Left, Tool::Copy, &session.ctx);
+    super::tests::draw_dialog(&mut session.app, &session.ctx, None);
+    super::tests::draw_dialog(&mut session.app, &session.ctx, Some(egui::Key::Enter));
+    crate::tests::wait_for_dialog_read(&mut session.app, &session.ctx, |app| app.dialog.is_none());
+    let job = session.app.engine.jobs.last().unwrap();
+    assert_eq!(job.queue, OperationQueue::Parallel);
+    assert_ne!(job.state, engine::JobState::Held);
+}
+
+#[test]
+fn typing_replaces_the_selected_destination_name() {
+    for (name, renamed, folder, tool) in [
+        ("café.tar.gz", "renamed.gz", false, Tool::Copy),
+        ("folder.v1", "renamed", true, Tool::Move),
+        (".hidden", "renamed", false, Tool::Copy),
+    ] {
+        let mut session = Session::new();
+        let source = session.left.join(name);
+        if folder {
+            std::fs::create_dir(&source).unwrap();
+        } else {
+            std::fs::write(&source, "original contents").unwrap();
+        }
+        session.app.engine.settings.show_hidden = true;
+        session.app.engine.dispatch(Command::Refresh);
+        session.settle();
+        session.focus(&source);
+        session.app.invoke(Side::Left, tool, &session.ctx);
+        session.dialog_frame(Vec::new());
+        session.dialog_frame(vec![egui::Event::Text("renamed".into())]);
+        let target = session.right.join(renamed);
+        assert_eq!(
+            session.app.dialog.as_ref().unwrap().primary,
+            path_label(&target)
+        );
+        super::tests::draw_dialog(&mut session.app, &session.ctx, Some(egui::Key::Enter));
+        crate::tests::wait_for_dialog_read(&mut session.app, &session.ctx, |app| {
+            app.dialog.is_none()
+        });
+        session.settle();
+        assert!(target.exists());
+        assert_eq!(source.exists(), !folder);
+    }
+}
+
+#[test]
+fn transfer_destination_focus_respects_disabled_name_selection_and_multiple_items() {
+    let mut session = Session::new();
+    session.app.engine.settings.select_transfer_name = false;
+    session.app.invoke(Side::Left, Tool::Copy, &session.ctx);
+    session.dialog_frame(Vec::new());
+    session.dialog_frame(vec![egui::Event::Text(".backup".into())]);
+    assert_eq!(
+        session.app.dialog.as_ref().unwrap().primary,
+        path_label(&session.right.join("original.txt.backup"))
+    );
+
+    session.app.engine.settings.select_transfer_name = true;
+    session.app.open_transfer(
+        Side::Left,
+        Side::Right,
+        vec![
+            session.left.join("original.txt"),
+            session.left.join("second.txt"),
+        ],
+        session.right.clone(),
+        false,
+    );
+    session.dialog_frame(Vec::new());
+    session.dialog_frame(vec![egui::Event::Text("/subfolder".into())]);
+    assert_eq!(
+        session.app.dialog.as_ref().unwrap().primary,
+        path_label(&session.right.join("subfolder"))
+    );
+}
+
+#[test]
+fn expanded_transfer_dialog_scrolls_and_keeps_the_footer_visible() {
+    let mut session = Session::new();
+    session.app.invoke(Side::Left, Tool::Copy, &session.ctx);
+    session.click_dialog_text("Advanced options");
+
+    let visible_text = |frame: &egui::FullOutput, name: &str| {
+        frame.shapes.iter().find_map(|item| {
+            let egui::Shape::Text(text) = &item.shape else {
+                return None;
+            };
+            let point = text.pos + text.galley.rect.center().to_vec2();
+            (text.galley.text() == name && item.clip_rect.contains(point)).then_some(point)
+        })
+    };
+    let height = 360.;
+    session.dialog_frame_at_height(Vec::new(), height);
+    let before = session.dialog_frame_at_height(Vec::new(), height);
+    let header = visible_text(&before, "Copy files").unwrap();
+    let footer = visible_text(&before, "Cancel").unwrap();
+    assert!(header.y < 40. && footer.y > height - 40.);
+    assert!(footer.y < height);
+    assert!(visible_text(&before, "Wait for overlapping active transfers").is_none());
+    for policy in ["Files: Ask", "Folders: Ask"] {
+        assert!((visible_text(&before, policy).unwrap().y - footer.y).abs() < 4.);
+    }
+
+    let scroll = vec![
+        egui::Event::PointerMoved(egui::pos2(header.x, height / 2.)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., -2000.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ];
+    session.dialog_frame_at_height(scroll, height);
+    // Allow the smooth wheel scroll to reach the bottom of the form.
+    let after = (0..30)
+        .map(|_| session.dialog_frame_at_height(Vec::new(), height))
+        .find(|frame| visible_text(frame, "Wait for overlapping active transfers").is_some())
+        .expect("the scheduling controls should scroll into view");
+    assert_eq!(visible_text(&after, "Cancel"), Some(footer));
 }
 
 #[test]
@@ -282,7 +460,7 @@ fn copy_and_move_keep_the_original_destination_until_edited() {
     assert!(destination.join("original.txt").is_file());
 
     let mut moving = Dialog::transfer(Side::Left, vec![source.clone()], destination, true);
-    moving.primary = "~/right".into();
+    moving.primary = "~/right/".into();
     session.submit(&moving);
     assert!(session.right.join("original.txt").is_file());
     assert!(!source.exists());
@@ -293,8 +471,11 @@ fn transfer_split_and_checksum_forms_queue_expected_work() {
     let mut session = Session::new();
     let original = session.left.join("original.txt");
     let mut copy = session.dialog(Tool::Copy);
-    assert_eq!(copy.primary, path_label(&session.right));
-    copy.primary = "missing".into();
+    assert_eq!(
+        copy.primary,
+        path_label(&session.right.join("original.txt"))
+    );
+    copy.primary = "missing/original.txt".into();
     assert!(
         session
             .app
@@ -312,7 +493,7 @@ fn transfer_split_and_checksum_forms_queue_expected_work() {
     });
     let mut copy = session.app.dialog.take().unwrap();
     assert!(session.app.engine.jobs.is_empty());
-    copy.primary = "~/right".into();
+    copy.primary = "~/right/original.txt".into();
     session.submit(&copy);
     assert_eq!(session.app.engine.jobs.last().unwrap().target, Side::Right);
     assert_eq!(
@@ -535,14 +716,17 @@ fn file_clipboard_distinguishes_local_cut_from_external_copies_and_text() {
     let transfer = app.dialog.take().unwrap();
     assert!(matches!(transfer.tool, Tool::Move));
     assert_eq!(transfer.paths, std::slice::from_ref(&source));
-    assert_eq!(transfer.primary, path_label(&right));
+    assert_eq!(transfer.primary, path_label(&right.join("sample.txt")));
 
-    let external = left.join("external.txt");
+    let external = left.join("external.folder");
+    std::fs::create_dir(&external).unwrap();
     native.borrow_mut().files = vec![external.clone()];
     app.invoke(Side::Right, Tool::Paste, &ctx);
+    crate::tests::wait_for_dialog_read(&mut app, &ctx, |app| app.dialog.is_some());
     let transfer = app.dialog.take().unwrap();
     assert!(matches!(transfer.tool, Tool::Copy));
     assert_eq!(transfer.paths, [external]);
+    assert!(transfer.transfer_folder);
 
     native.borrow_mut().files.clear();
     native.borrow_mut().file_clipboard_unavailable = true;
@@ -612,7 +796,10 @@ fn dropping_into_an_archive_offers_pack_and_rejects_moving() {
     );
     let dialog = session.app.dialog.take().unwrap();
     assert!(matches!(dialog.kind, Kind::Transfer));
-    assert_eq!(dialog.primary, path_label(&session.right));
+    assert_eq!(
+        dialog.primary,
+        path_label(&session.right.join("original.txt"))
+    );
     assert!(session.app.engine.jobs.is_empty());
 }
 

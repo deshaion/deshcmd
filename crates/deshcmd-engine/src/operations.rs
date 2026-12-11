@@ -64,6 +64,8 @@ pub struct TransferOptions {
     pub omit_empty: bool,
     pub mask: String,
     pub rename_mask: String,
+    /// Literal destination name for a single source, taking precedence over the rename mask.
+    pub destination_name: Option<std::ffi::OsString>,
 }
 impl Default for TransferOptions {
     fn default() -> Self {
@@ -80,6 +82,7 @@ impl Default for TransferOptions {
             omit_empty: false,
             mask: String::new(),
             rename_mask: String::new(),
+            destination_name: None,
         }
     }
 }
@@ -1082,6 +1085,17 @@ impl Worker<'_> {
         moving: bool,
         options: TransferOptions,
     ) -> io::Result<String> {
+        if let Some(name) = &options.destination_name
+            && (!matches!(paths.as_slice(), [path] if path.file_name().is_some())
+                || Path::new(name).file_name() != Some(name)
+                || name.as_encoded_bytes().contains(&0)
+                || (cfg!(windows) && name.as_encoded_bytes().contains(&b':')))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Enter a valid destination name for a single file or folder",
+            ));
+        }
         let destination = destination.canonicalize()?;
         if !destination.is_dir() {
             return Err(io::Error::other("Destination must be a directory"));
@@ -1124,12 +1138,12 @@ impl Worker<'_> {
         let total = paths.len();
         let mut stopped = None;
         for path in paths {
-            let target = match transfer
-                .worker
-                .control
-                .check()
-                .and_then(|()| rename_for_transfer(&path, &transfer.options.rename_mask))
-            {
+            let target = match transfer.worker.control.check().and_then(|()| {
+                match &transfer.options.destination_name {
+                    Some(name) => Ok(name.clone()),
+                    None => rename_for_transfer(&path, &transfer.options.rename_mask),
+                }
+            }) {
                 Ok(name) => destination.join(name),
                 Err(error) => {
                     stopped = Some(error);
