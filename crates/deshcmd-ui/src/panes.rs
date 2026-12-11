@@ -276,7 +276,7 @@ impl PanelUi {
         }
         let mut contents = child(
             root,
-            Id::unique(("file-list", side.index(), tab.id, tab.listing_generation())),
+            Id::unique(("file-list", side.index(), tab.id, tab.location())),
             body,
             Layout::top_down(Align::Min),
         );
@@ -980,11 +980,15 @@ fn file_scroll_area(
     tab: &Tab,
     columns: usize,
 ) -> egui::ScrollArea {
+    // Keep partial results from clamping the completed listing's saved offset.
+    let scroll_salt = (salt, tab.provisional().then(|| tab.listing_generation()));
+    let id = ui.make_persistent_id(egui::IdSalt::new(scroll_salt));
+    let state = egui::scroll_area::State::load(ui.ctx(), id);
     let area = egui::ScrollArea::vertical()
-        .id_salt(salt)
+        .id_salt(scroll_salt)
         .auto_shrink([false, false]);
     if !tab.provisional() {
-        let id = ui.make_persistent_id(("provisional-scroll", salt));
+        let id = ui.make_persistent_id(("provisional-scroll", salt, tab.listing_generation()));
         let anchor = ui.data_mut(|data| data.remove_temp::<PathBuf>(id));
         if target.is_none()
             && let Some(index) = anchor
@@ -997,9 +1001,7 @@ fn file_scroll_area(
         }
     }
     if let Some(index) = target {
-        // Match the persistent ID ScrollArea builds from its stored salt.
-        let id = ui.make_persistent_id(egui::IdSalt::new(salt));
-        let offset = egui::scroll_area::State::load(ui.ctx(), id)
+        let offset = state
             .map(|state| state.clamped_offset().y)
             .unwrap_or_default();
         let top = index as f32 * (height + ui.spacing().item_spacing.y);
@@ -1023,7 +1025,7 @@ fn remember_provisional_scroll(
     columns: usize,
 ) {
     if tab.provisional() {
-        let id = ui.make_persistent_id(("provisional-scroll", salt));
+        let id = ui.make_persistent_id(("provisional-scroll", salt, tab.listing_generation()));
         let row = (offset / stride).floor() as usize;
         ui.data_mut(|data| {
             if row != 0

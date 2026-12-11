@@ -709,6 +709,7 @@ fn panel_navigation_and_preview_shortcuts() {
     std::fs::create_dir_all(&child).unwrap();
     for index in 0..40 {
         std::fs::create_dir(parent.join(format!("a-{index:02}"))).unwrap();
+        std::fs::write(child.join(format!("file-{index:02}")), "").unwrap();
     }
     ctx.memory_mut(|memory| memory.surrender_focus(panes::filter_id(side)));
     app.engine.dispatch(Command::Navigate {
@@ -724,6 +725,24 @@ fn panel_navigation_and_preview_shortcuts() {
     assert_eq!(app.engine.tab(side).current().unwrap().path, child);
     assert_eq!(app.engine.tab(side).marked_count(), 0);
     focus_outline(draw(&mut app, &mut frame, vec![]));
+
+    press(&mut app, &mut frame, Key::ArrowRight, plain);
+    wait_for_listing(&mut app);
+    assert_eq!(app.engine.tab(side).base(), child);
+    press(&mut app, &mut frame, Key::End, plain);
+    press(&mut app, &mut frame, Key::ArrowUp, plain);
+    let before = focus_outline(draw(&mut app, &mut frame, vec![]));
+    let focused = app.engine.tab(side).current().unwrap().path.clone();
+    press(&mut app, &mut frame, Key::ArrowLeft, plain);
+    wait_for_listing(&mut app);
+    assert_eq!(app.engine.tab(side).current().unwrap().path, child);
+    press(&mut app, &mut frame, Key::ArrowRight, plain);
+    wait_for_listing(&mut app);
+    assert_eq!(app.engine.tab(side).current().unwrap().path, focused);
+    let after = focus_outline(draw(&mut app, &mut frame, vec![]));
+    assert_eq!(before, after);
+    press(&mut app, &mut frame, Key::ArrowLeft, plain);
+    wait_for_listing(&mut app);
 
     app.engine.dispatch(Command::NewTab(side));
     app.engine.dispatch(Command::NewTab(side));
