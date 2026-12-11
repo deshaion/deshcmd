@@ -5,6 +5,7 @@ mod folder_sizes;
 mod loading;
 mod open_with;
 mod panes;
+mod path_completion;
 mod previews;
 mod probes;
 mod properties;
