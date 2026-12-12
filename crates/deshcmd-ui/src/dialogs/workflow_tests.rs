@@ -864,3 +864,68 @@ fn copy_and_verify_dialogs_submit_their_queue_options() {
         OperationQueue::Serial
     );
 }
+
+#[test]
+fn ctrl_m_opens_multi_rename_for_marked_items() {
+    let mut session = Session::new();
+    let original = session.left.join("original.txt");
+    let second = session.left.join("second.txt");
+    std::fs::write(&second, "").unwrap();
+    session.app.engine.dispatch(Command::Refresh);
+    session.settle();
+    for path in [original, second] {
+        session
+            .app
+            .engine
+            .dispatch(Command::Select(Side::Left, path, engine::Select::Toggle));
+    }
+    let saved_pattern = "[N]-saved.[E]";
+    session.app.engine.settings.multi_rename_history = vec![
+        "[F]".into(),
+        r#"[F]{"x":"y"|regex}"#.into(),
+        saved_pattern.into(),
+    ];
+    let mut actions = Vec::new();
+    let mut output = session.ctx.run_ui(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::M,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        },
+        |_| session.app.keyboard(&session.ctx, &mut actions),
+    );
+    output.textures_delta.clear();
+    assert!(matches!(
+        actions.as_slice(),
+        [Action::Tool(Side::Left, Tool::MultiRename)]
+    ));
+    for action in actions {
+        session.app.apply(action, &session.ctx);
+    }
+    let dialog = session.app.dialog.as_ref().unwrap();
+    assert_eq!(dialog.paths.len(), 2);
+    assert!(dialog.multi_rename.is_some());
+
+    assert_eq!(
+        session.app.engine.settings.multi_rename_history,
+        ["[F]", saved_pattern]
+    );
+    let input = session.find_dialog_text("[F]");
+    session.click_dialog_at(input - egui::vec2(29., 0.));
+    session.click_dialog_text(saved_pattern);
+    session.find_dialog_text("original-saved.txt");
+    session.find_dialog_text("second-saved.txt");
+    session.click_dialog_text("Rename 2 items");
+    session.settle();
+    assert!(session.left.join("original-saved.txt").is_file());
+    assert!(session.left.join("second-saved.txt").is_file());
+    let settings = session.app.engine.snapshot();
+    let restored: engine::Settings =
+        serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+    assert_eq!(restored.multi_rename_history, [saved_pattern, "[F]"]);
+}

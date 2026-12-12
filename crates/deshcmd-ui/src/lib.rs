@@ -1593,6 +1593,9 @@ impl App {
                 actions.push(Action::Tool(side, tool));
             }
         }
+        if initial_press(egui::Modifiers::CTRL, Key::M) {
+            actions.push(Action::Tool(side, Tool::MultiRename));
+        }
         for (key, tool) in [
             (Key::F2, Tool::Rename),
             (Key::F5, Tool::Copy),
@@ -1646,6 +1649,7 @@ impl App {
                             ("Ctrl + R", "Refresh the active panel"),
                             ("Ctrl + .", "Toggle hidden files"),
                             ("F2", "Rename"),
+                            ("Ctrl + M", "Multi-rename"),
                             ("Ctrl + Q / F3", "Toggle Quick View"),
                             ("Shift + F4", "Create text file"),
                             ("F5 / F6", "Copy or move to opposite panel"),

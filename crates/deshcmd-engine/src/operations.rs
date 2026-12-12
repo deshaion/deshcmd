@@ -237,6 +237,7 @@ pub enum Operation {
         source: PathBuf,
         target: PathBuf,
     },
+    MultiRename(Vec<(PathBuf, PathBuf)>),
     Mkdir(PathBuf),
     Create(PathBuf),
     Delete {
@@ -314,6 +315,7 @@ impl Operation {
             Self::Transfer { moving: true, .. } => "Move",
             Self::Transfer { .. } => "Copy",
             Self::Rename { .. } => "Rename",
+            Self::MultiRename(_) => "Multi-rename",
             Self::Mkdir(_) => "Create folder",
             Self::Create(_) => "Create file",
             Self::Delete { trash: true, .. } => "Move to Trash",
@@ -343,6 +345,12 @@ impl Operation {
             } => (paths, Some(destination)),
             Self::Rename { source, target } | Self::Link { source, target, .. } => {
                 (std::slice::from_ref(source), Some(target))
+            }
+            Self::MultiRename(pairs) => {
+                return JobPaths {
+                    items: pairs.iter().map(|(source, _)| source.clone()).collect(),
+                    destination: None,
+                };
             }
             Self::Split {
                 source,
@@ -657,6 +665,13 @@ impl Worker<'_> {
                     }
                 }
                 "Renamed item".into()
+            }
+            Operation::MultiRename(pairs) => {
+                batch_rename(&pairs, || self.control.check())?;
+                for _ in &pairs {
+                    self.finish_item();
+                }
+                format!("Renamed {} items", pairs.len())
             }
             Operation::Mkdir(path) => {
                 fs::create_dir_all(parent(&path)?)?;
@@ -2653,4 +2668,112 @@ impl Worker<'_> {
         }
         Ok(results.join("\n"))
     }
+}
+
+fn batch_rename(
+    pairs: &[(PathBuf, PathBuf)],
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<()> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut sources = HashSet::new();
+    let mut targets = HashSet::new();
+    for (source, target) in pairs {
+        check()?;
+        if !source.is_absolute()
+            || source.parent() != target.parent()
+            || target.as_os_str()
+                != source
+                    .with_file_name(target.file_name().unwrap_or_default())
+                    .as_os_str()
+            || !target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(crate::multi_rename::valid_name)
+            || !sources.insert(source.as_path())
+            || !targets.insert(target.as_path())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid or duplicate rename path",
+            ));
+        }
+        source.symlink_metadata()?;
+    }
+    for (source, _) in pairs {
+        if source
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| sources.contains(ancestor))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "A selected folder contains another selected item",
+            ));
+        }
+    }
+
+    let mut folders = HashMap::new();
+    let mut staged = Vec::new();
+    let mut committed = 0;
+    let result = (|| {
+        for (index, (source, target)) in pairs.iter().enumerate() {
+            if source == target {
+                continue;
+            }
+            check()?;
+            let parent = parent(source)?;
+            let folder = match folders.entry(parent) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(
+                    tempfile::Builder::new()
+                        .prefix(".deshcmd-rename-")
+                        .tempdir_in(parent)?
+                        .keep(),
+                ),
+            };
+            let temporary = folder.join(index.to_string());
+            rename_noreplace(source, &temporary)?;
+            staged.push((source, target, temporary));
+        }
+        for (_, target, temporary) in &staged {
+            check()?;
+            rename_noreplace(temporary, target)?;
+            committed += 1;
+        }
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        let mut recovery = Vec::new();
+        let mut unavailable = HashSet::new();
+        // Move committed items back to staging before restoring any original names.
+        for (index, (_, target, temporary)) in staged[..committed].iter().enumerate().rev() {
+            if let Err(rollback) = rename_noreplace(target, temporary) {
+                unavailable.insert(index);
+                recovery.push(format!("{} ({rollback})", target.display()));
+            }
+        }
+        for (index, (source, _, temporary)) in staged.iter().enumerate().rev() {
+            if !unavailable.contains(&index)
+                && let Err(rollback) = rename_noreplace(temporary, source)
+            {
+                recovery.push(format!("{} ({rollback})", temporary.display()));
+            }
+        }
+        for folder in folders.values() {
+            let _ = fs::remove_dir(folder);
+        }
+        if recovery.is_empty() {
+            return Err(error);
+        }
+        return Err(io::Error::other(format!(
+            "{error}. Could not restore items at {}",
+            recovery.join(", ")
+        )));
+    }
+    for folder in folders.values() {
+        fs::remove_dir(folder)?;
+    }
+    Ok(())
 }

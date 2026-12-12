@@ -1626,3 +1626,29 @@ fn unchecked_copies_with_a_shared_destination_wait_for_the_active_writer() {
     assert_eq!(engine.jobs[1].state, JobState::Done);
     assert_eq!(fs::read(dest.join("file")).unwrap(), b"second copy");
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[test]
+fn multi_rename_updates_file_list_paths_simultaneously() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let a = root.join("a.txt");
+    let b = root.join("b.txt");
+    fs::write(&a, "first").unwrap();
+    fs::write(&b, "second").unwrap();
+    let mut engine = open(&root, &root);
+    let side = Side::Left;
+    engine.dispatch(Command::LoadList(side, "a.txt\nb.txt".into()));
+    pump(&mut engine, |engine| !engine.tab(side).busy());
+    engine.dispatch(Command::Select(side, a.clone(), Select::Focus));
+    run(
+        &mut engine,
+        Operation::MultiRename(vec![(a.clone(), b.clone()), (b.clone(), a.clone())]),
+    );
+    pump(&mut engine, |engine| !engine.tab(side).busy());
+    assert_eq!(engine.jobs.last().unwrap().state, JobState::Done);
+    assert_eq!(engine.tab(side).entry_count(), 2);
+    assert_eq!(engine.tab(side).current().unwrap().path, b);
+    assert_eq!(fs::read_to_string(a).unwrap(), "second");
+    assert_eq!(fs::read_to_string(b).unwrap(), "first");
+}

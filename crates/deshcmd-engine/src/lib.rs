@@ -1,6 +1,7 @@
 mod archives;
 mod changes;
 mod listing;
+pub mod multi_rename;
 mod navigation;
 mod open_with;
 mod operation_queue;
@@ -129,6 +130,9 @@ pub struct Settings {
     pub double_click_new_tab: bool,
     pub parallel_workers: usize,
     pub select_transfer_name: bool,
+    pub multi_rename_size: [f32; 2],
+    pub multi_rename_column_ratio: f32,
+    pub multi_rename_history: Vec<String>,
     pub confirm_trash: bool,
     pub confirm_delete: bool,
     pub columns: Vec<Column>,
@@ -155,6 +159,9 @@ impl Default for Settings {
             double_click_new_tab: true,
             parallel_workers: 2,
             select_transfer_name: true,
+            multi_rename_size: [760., 650.],
+            multi_rename_column_ratio: 0.49,
+            multi_rename_history: Vec::new(),
             confirm_trash: true,
             confirm_delete: true,
             columns: vec![Column::Name, Column::Size, Column::Modified],
@@ -916,7 +923,7 @@ enum Event {
         result: io::Result<String>,
         progress: Progress,
         warnings: Vec<String>,
-        renamed: Option<(PathBuf, PathBuf)>,
+        renamed: HashMap<PathBuf, PathBuf>,
         effects: changes::Effects,
     },
 }
@@ -1862,7 +1869,7 @@ impl Engine {
         }
     }
 
-    fn apply_rename_to_tabs(&mut self, source: &Path, target: &Path) {
+    fn apply_renames_to_tabs(&mut self, renamed: &HashMap<PathBuf, PathBuf>) {
         for pane in &mut self.panes {
             for tab in &mut pane.tabs {
                 let paths = match &mut tab.saved.location {
@@ -1872,20 +1879,31 @@ impl Engine {
                     _ => &mut [],
                 };
                 let mut location_changed = false;
-                for path in paths.iter_mut().filter(|path| *path == source) {
-                    *path = target.to_owned();
-                    location_changed = true;
+                for path in paths {
+                    if let Some(target) = renamed.get(path) {
+                        *path = target.clone();
+                        location_changed = true;
+                    }
                 }
                 if location_changed {
                     tab.history[tab.history_index].location = tab.saved.location.clone();
                 }
-                let focused = tab.cursor.as_deref() == Some(source)
-                    || tab.pending_cursor.as_deref() == Some(source)
-                    || (tab.selected.len() == 1 && tab.selected.contains(source));
-                if focused {
-                    tab.pending_cursor = Some(target.to_owned());
+                let target = tab
+                    .pending_cursor
+                    .iter()
+                    .chain(tab.cursor.iter())
+                    .map(PathBuf::as_path)
+                    .chain(
+                        tab.selected
+                            .iter()
+                            .take(usize::from(tab.selected.len() == 1))
+                            .map(Arc::as_ref),
+                    )
+                    .find_map(|path| renamed.get(path));
+                if let Some(target) = target {
+                    tab.pending_cursor = Some(target.clone());
                 }
-                if focused || location_changed {
+                if target.is_some() || location_changed {
                     // A scan started before the rename can still contain the old path.
                     tab.invalidate_scan();
                 }
@@ -2372,8 +2390,11 @@ impl Engine {
                 warnings: Vec::new(),
             };
             let renamed = match &operation {
-                Operation::Rename { source, target } => Some((source.clone(), target.clone())),
-                _ => None,
+                Operation::Rename { source, target } => {
+                    HashMap::from([(source.clone(), target.clone())])
+                }
+                Operation::MultiRename(pairs) => pairs.iter().cloned().collect(),
+                _ => HashMap::new(),
             };
             let effects = if worker.control.is_cancelled() {
                 changes::Effects::default()
@@ -2577,10 +2598,8 @@ impl Engine {
                     renamed,
                     effects,
                 } => {
-                    if result.is_ok()
-                        && let Some((source, target)) = renamed
-                    {
-                        self.apply_rename_to_tabs(&source, &target);
+                    if result.is_ok() && !renamed.is_empty() {
+                        self.apply_renames_to_tabs(&renamed);
                     }
                     let mut created_focus = None;
                     if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {

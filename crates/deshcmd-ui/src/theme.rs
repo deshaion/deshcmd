@@ -171,6 +171,8 @@ pub enum Icon {
     Link,
     Pin,
     Chevron,
+    ChevronDown,
+    Check,
     Download,
 }
 
@@ -457,6 +459,8 @@ impl Icon {
             Self::Chevron => {
                 line(&[(6., 4.), (10., 8.), (6., 12.)]);
             }
+            Self::ChevronDown => line(&[(4., 6.), (8., 10.), (12., 6.)]),
+            Self::Check => line(&[(3., 8.), (6.5, 11.5), (13., 4.5)]),
             Self::Download => {
                 line(&[(8., 2.), (8., 10.)]);
                 line(&[(4., 7.), (8., 11.), (12., 7.)]);

@@ -195,6 +195,13 @@ impl Access {
                 }
             }
             Operation::Create(_) | Operation::Export { .. } => {}
+            Operation::MultiRename(pairs) => {
+                writes.add_all(
+                    pairs
+                        .iter()
+                        .map(|(source, _)| source.parent().unwrap_or(source)),
+                );
+            }
             Operation::Rename { .. }
             | Operation::Delete { .. }
             | Operation::Wipe { .. }
