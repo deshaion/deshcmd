@@ -1,3 +1,5 @@
+mod multi_rename;
+
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -32,6 +34,7 @@ pub(crate) enum Tool {
     CopyHere,
     Move,
     Rename,
+    MultiRename,
     Trash,
     Delete,
     Wipe,
@@ -139,6 +142,7 @@ pub(crate) struct Dialog {
     error: Option<String>,
     validating: Option<(u64, u64)>,
     properties: Option<Properties>,
+    multi_rename: Option<multi_rename::Editor>,
 }
 
 impl Dialog {
@@ -179,6 +183,7 @@ impl Dialog {
             error: None,
             validating: None,
             properties: None,
+            multi_rename: None,
         }
     }
     fn transfer(side: Side, paths: Vec<PathBuf>, destination: PathBuf, moving: bool) -> Self {
@@ -321,6 +326,7 @@ pub(crate) fn file_menu(ui: &mut Ui, side: Side, actions: &mut Vec<Action>) {
         ("New text file · Shift+F4", Tool::NewFile),
         ("Go to folder…", Tool::FolderPicker),
         ("Rename · F2", Tool::Rename),
+        ("Multi-rename · Ctrl+M", Tool::MultiRename),
         ("Copy to other panel · F5", Tool::Copy),
         ("Copy in this folder · Shift+F5", Tool::CopyHere),
         ("Move to other panel · F6", Tool::Move),
@@ -379,6 +385,7 @@ pub(crate) fn entry_menu(ui: &mut Ui, side: Side, entry: &Entry, actions: &mut V
     );
     for (name, tool) in [
         ("Rename", Tool::Rename),
+        ("Multi-rename…", Tool::MultiRename),
         ("Copy to other panel", Tool::Copy),
         ("Move to other panel", Tool::Move),
         (&copy_path, Tool::CopyPaths),
@@ -697,8 +704,35 @@ impl App {
             self.notice("Use Copy to add files to an archive");
             return;
         }
+        if matches!(tool, Tool::MultiRename) {
+            let paths = tab.operands();
+            if paths.len() < 2 {
+                self.notice("Mark at least two files or folders to use Multi-rename");
+                return;
+            }
+            self.engine
+                .settings
+                .multi_rename_history
+                .retain(|pattern| engine::multi_rename::Pattern::parse(pattern).is_ok());
+            let mut dialog = Dialog::new(Kind::Text, tool, side, "Multi-rename", paths.clone());
+            dialog.multi_rename = Some(multi_rename::Editor::new());
+            self.dialog = Some(dialog);
+            self.run_for_dialog(
+                move || engine::multi_rename::Selection::read(paths),
+                |app, _, result| {
+                    if let Some(editor) = app
+                        .dialog
+                        .as_mut()
+                        .and_then(|dialog| dialog.multi_rename.as_mut())
+                    {
+                        editor.loaded(result);
+                    }
+                },
+            );
+            return;
+        }
         let mut result = match tool {
-            Tool::FindFiles => unreachable!(),
+            Tool::FindFiles | Tool::MultiRename => unreachable!(),
             Tool::UnlockArchive => {
                 if let Some(archive) = archive.as_ref() {
                     let mut dialog = Dialog::new(
@@ -1456,6 +1490,29 @@ impl App {
             return;
         }
         let mut dialog = self.dialog.take().unwrap();
+        if let Some(editor) = &mut dialog.multi_rename {
+            match editor.show(
+                ctx,
+                dialog.paths.len(),
+                &mut self.engine.settings.multi_rename_size,
+                &mut self.engine.settings.multi_rename_column_ratio,
+                &mut self.engine.settings.multi_rename_history,
+            ) {
+                multi_rename::Outcome::Open => self.dialog = Some(dialog),
+                multi_rename::Outcome::Close => self.cancel_dialog_read(),
+                multi_rename::Outcome::Rename(pairs) => {
+                    self.apply(
+                        Action::Command(Command::QueueFor(
+                            dialog.side,
+                            Operation::MultiRename(pairs),
+                            false,
+                        )),
+                        ctx,
+                    );
+                }
+            }
+            return;
+        }
         if let Some(properties) = &mut dialog.properties {
             match properties.show(ctx) {
                 properties::Outcome::KeepOpen => self.dialog = Some(dialog),

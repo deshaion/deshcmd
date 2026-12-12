@@ -100,6 +100,12 @@ impl Effects {
                 add(source, Branch);
                 add(target, Branch);
             }
+            Operation::MultiRename(pairs) => {
+                for (source, target) in pairs {
+                    add(source, Branch);
+                    add(target, Branch);
+                }
+            }
             Operation::Mkdir(path) => {
                 add(path, Item);
                 for parent in path

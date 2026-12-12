@@ -1411,3 +1411,50 @@ fn occupied_size_uses_scaled_units_and_counts_nested_files() {
         1536
     );
 }
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn multi_rename_swaps_names_and_rolls_back_when_a_destination_appears() {
+    let folder = tempfile::tempdir().unwrap();
+    let a = folder.path().join("a.txt");
+    let b = folder.path().join("b.txt");
+    let occupied = folder.path().join("occupied.txt");
+    fs::write(&a, "a contents").unwrap();
+    fs::write(&b, "b contents").unwrap();
+
+    let swapped = vec![(a.clone(), b.clone()), (b.clone(), a.clone())];
+    batch_rename(&swapped, || Ok(())).unwrap();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "b contents");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "a contents");
+
+    let checks = std::cell::Cell::new(0);
+    let error = batch_rename(
+        &[(a.clone(), b.clone()), (b.clone(), occupied.clone())],
+        || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 6 {
+                fs::write(&occupied, "external contents").unwrap();
+            }
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(&a).unwrap(), "b contents");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "a contents");
+    assert_eq!(fs::read_to_string(&occupied).unwrap(), "external contents");
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+
+    checks.set(0);
+    batch_rename(&swapped, || {
+        checks.set(checks.get() + 1);
+        if checks.get() == 6 {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Cancelled"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(fs::read_to_string(&a).unwrap(), "b contents");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "a contents");
+    assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+}

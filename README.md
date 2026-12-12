@@ -148,3 +148,23 @@ cargo clippy --workspace --all-targets
 cargo test --workspace
 cargo build --release -p deshcmd
 ```
+
+## Multi-rename
+
+Mark two or more files or folders and press **Ctrl+M** to open the live preview. Drag the column divider to adjust the name columns or the lower-right grip to resize the dialog. DeshCmd remembers the dialog dimensions and the name-column split between sessions.
+
+Copy or paste the entire pattern as plain text. Type `[` to search for variables or `{` to add a replacement. Click a replacement chip to edit or remove its rule. The arrow at the start of the pattern field opens **Recent patterns**, which keeps the last 15 distinct patterns submitted for renaming across sessions.
+
+| Pattern | Result |
+| --- | --- |
+| `[F]` | Full original filename |
+| `[N]`, `[E]` | Original name without extension and extension without the dot |
+| `[P]`, `[P:2]` | Parent and grandparent folder names |
+| `[D]`, `[T]`, `[CD]` | Local modification date, modification time, and creation date if available |
+| `[N:3]`, `[N:1:5]`, `[N:-3]` | From character three, first five characters, and last three characters |
+| `[C:001:5]` | Counter starting at 001 and increasing by five |
+| `[N:1:10\|upper].[E\|lower]` | Uppercase the first ten name characters and lowercase the extension |
+
+Chain `upper`, `lower`, `title`, `trim`, and `capitalize` with `|`. Use the start-and-length form, such as `[P:1:5]`, to slice a parent name. Escape a literal opening bracket, brace, or backslash with a backslash.
+
+A pattern such as `[F]{"0z":"3z"}{" ":"_"}` applies literal replacements to the generated name from left to right. Use `|.*` for regular expressions and `|Aa` for case matching in a rule such as `{"^photo":"Image"|.*|Aa}`. The preview flags duplicate destinations and names already in use. The batch uses temporary names to support swaps and longer cycles.
