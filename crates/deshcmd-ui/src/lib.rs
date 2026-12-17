@@ -1059,7 +1059,7 @@ impl App {
                 ui.spacing_mut().interact_size.y = 18.;
                 for job in &self.engine.jobs {
                     ui.horizontal(|ui| {
-                        ui.label(label(job.title, 13., TEXT).strong());
+                        ui.label(label(job.title.as_str(), 13., TEXT).strong());
                         let ink = match job.state {
                             JobState::Failed => RED,
                             JobState::Done => ACCENT,
@@ -1846,6 +1846,7 @@ impl App {
                 show_file_tooltips: !self.interface.hide_file_tooltips,
                 open_with: &mut self.open_with,
                 open_with_commands: &self.engine.settings.open_with_commands,
+                custom_commands: &self.engine.settings.custom_commands,
                 reveal_cursor: self.interface.focus_scroll == Some(side) || cursor_restored,
                 history_preview: self.engine.history_preview(side),
                 pending_jobs: &pending_jobs,

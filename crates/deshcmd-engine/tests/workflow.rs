@@ -1652,3 +1652,100 @@ fn multi_rename_updates_file_list_paths_simultaneously() {
     assert_eq!(fs::read_to_string(a).unwrap(), "second");
     assert_eq!(fs::read_to_string(b).unwrap(), "first");
 }
+
+#[cfg(unix)]
+#[test]
+fn custom_command_runs_once_per_item_in_its_parent_and_reports_failures() {
+    use deshcmd_engine::{CommandTargets, CustomCommand};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let folder = root.join("nested folder");
+    fs::create_dir(&folder).unwrap();
+    let failed = root.join("fail.txt");
+    let special = folder.join(OsStr::from_bytes(b"space ; $(touch unexpected) * raw\xff"));
+    for path in [&failed, &special] {
+        fs::write(path, []).unwrap();
+    }
+    let mut engine = open(&root, &root);
+    engine.settings.auto_refresh = false;
+    run(
+        &mut engine,
+        Operation::CustomCommand {
+            command: CustomCommand {
+                name: "Record paths".into(),
+                script: r#"if [ "${file##*/}" = fail.txt ]; then
+  printf 'fixture failure' >&2
+  exit 9
+fi
+printf '%s\n' "$file" >> result.txt"#
+                    .into(),
+                targets: CommandTargets::Both,
+            },
+            paths: vec![failed, special.clone(), folder.clone()],
+        },
+    );
+    let job = engine.jobs.last().unwrap();
+    assert_eq!(job.title, "Record paths");
+    assert_eq!(job.state, JobState::Failed);
+    assert_eq!(job.progress.items, 3);
+    assert_eq!(job.progress.item_total, Some(3));
+    assert_eq!(job.warnings.len(), 1);
+    assert!(job.warnings[0].contains("fixture failure"));
+    for (directory, target) in [(&root, folder.as_path()), (&folder, special.as_path())] {
+        let mut expected = target.as_os_str().as_bytes().to_vec();
+        expected.push(b'\n');
+        assert_eq!(fs::read(directory.join("result.txt")).unwrap(), expected);
+        assert!(!directory.join("unexpected").exists());
+    }
+    pump(&mut engine, |engine| !engine.tab(Side::Left).busy());
+    assert!(
+        engine
+            .tab(Side::Left)
+            .visible_entries()
+            .any(|entry| entry.name == "result.txt")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn custom_command_cancellation_skips_remaining_items() {
+    use deshcmd_engine::{CommandTargets, CustomCommand};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let first = root.join("first");
+    let second = root.join("second");
+    fs::write(&first, []).unwrap();
+    fs::write(&second, []).unwrap();
+    let mut engine = open(&root, &root);
+    engine.dispatch(Command::Queue(
+        Operation::CustomCommand {
+            command: CustomCommand {
+                name: "Long command".into(),
+                script: r#"printf '%s' "$file" > started
+: > ready
+for tick in 1 2 3 4 5 6 7 8 9 10; do sleep 1; done"#
+                    .into(),
+                targets: CommandTargets::Files,
+            },
+            paths: vec![first.clone(), second],
+        },
+        false,
+    ));
+    pump(&mut engine, |_| root.join("ready").exists());
+    let id = engine.jobs.last().unwrap().id;
+    engine.dispatch(Command::CancelJob(id));
+    pump(&mut engine, |engine| {
+        engine.jobs.last().unwrap().state.finished()
+    });
+    let job = engine.jobs.last().unwrap();
+    assert_eq!(job.state, JobState::Cancelled);
+    assert_eq!(job.progress.items, 0);
+    assert_eq!(
+        fs::read_to_string(root.join("started")).unwrap(),
+        first.to_str().unwrap()
+    );
+}

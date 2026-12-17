@@ -1,3 +1,4 @@
+mod custom_commands;
 mod open_with;
 
 use deshcmd_engine::{Column, Command, MAX_PARALLEL_WORKERS, Settings, Side};
@@ -54,6 +55,7 @@ enum Page {
     Sorting,
     Columns,
     OpenWith,
+    Commands,
 }
 
 impl Page {
@@ -70,6 +72,7 @@ impl Page {
             Self::Sorting => "Sorting",
             Self::Columns => "Columns",
             Self::OpenWith => "Open with",
+            Self::Commands => "Commands",
         }
     }
 }
@@ -87,6 +90,7 @@ pub(crate) struct Preferences {
     page: Page,
     error: Option<String>,
     open_with: open_with::CommandSettings,
+    custom_commands: custom_commands::CommandSettings,
 }
 
 impl Preferences {
@@ -104,6 +108,7 @@ impl Preferences {
                     Page::Transfers,
                     Page::Confirmations,
                     Page::OpenWith,
+                    Page::Commands,
                 ][..],
             ),
             (
@@ -130,6 +135,9 @@ impl Preferences {
         ui.heading(self.page.title());
         match self.page {
             Page::OpenWith => self.open_with.table(ui, &self.workspace.open_with_commands),
+            Page::Commands => self
+                .custom_commands
+                .list(ui, &mut self.workspace.custom_commands),
             Page::Interface => {
                 ui.label("Interface zoom");
                 ui.horizontal(|ui| {
@@ -311,6 +319,7 @@ impl App {
             page: Page::Interface,
             error: None,
             open_with: open_with::CommandSettings::default(),
+            custom_commands: custom_commands::CommandSettings::default(),
         });
     }
 
@@ -393,7 +402,11 @@ impl App {
                 cancel |= ui.button("Cancel").clicked();
             });
         });
-        if preferences.open_with.is_editing() {
+        if preferences.custom_commands.is_editing() {
+            preferences
+                .custom_commands
+                .show_editor(ctx, &mut preferences.workspace.custom_commands);
+        } else if preferences.open_with.is_editing() {
             let commands = &mut preferences.workspace.open_with_commands;
             preferences
                 .open_with
@@ -426,6 +439,9 @@ impl App {
                 )
             })?;
         }
+        for command in &draft.custom_commands {
+            command.validate()?;
+        }
         if self.engine.settings.ignore != draft.ignore {
             self.engine.set_ignore(draft.ignore.clone())?;
         }
@@ -445,6 +461,7 @@ impl App {
         settings
             .open_with_commands
             .clone_from(&draft.open_with_commands);
+        settings.custom_commands.clone_from(&draft.custom_commands);
         settings.columns.clone_from(&draft.columns);
         settings
             .alternate_columns

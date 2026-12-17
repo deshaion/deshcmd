@@ -63,6 +63,7 @@ pub(crate) struct PaneScreen<'a> {
     pub show_file_tooltips: bool,
     pub open_with: &'a mut open_with::Menu,
     pub open_with_commands: &'a [engine::OpenWithCommand],
+    pub custom_commands: &'a [engine::CustomCommand],
     pub reveal_cursor: bool,
     pub pending_jobs: &'a [&'a engine::Job],
     pub preview: Option<(Option<&'a Entry>, TextPreviewStyle)>,
@@ -143,6 +144,7 @@ impl PanelUi {
             show_file_tooltips,
             open_with,
             open_with_commands,
+            custom_commands,
             reveal_cursor,
             preview,
             history_preview,
@@ -303,6 +305,7 @@ impl PanelUi {
         let mut row_menus = RowMenus {
             open_with,
             open_with_commands,
+            custom_commands,
             show_tooltips: show_file_tooltips,
         };
         let page = match tab.saved.view {
@@ -1067,6 +1070,7 @@ struct ListDisplay<'a> {
 struct RowMenus<'a> {
     open_with: &'a mut open_with::Menu,
     open_with_commands: &'a [engine::OpenWithCommand],
+    custom_commands: &'a [engine::CustomCommand],
     show_tooltips: bool,
 }
 
@@ -1354,6 +1358,7 @@ fn row_interaction(
                 .open_with
                 .submenu(ui, &entry.path, row_menus.open_with_commands, actions);
         }
+        custom_commands_menu(ui, side, tab, entry, row_menus.custom_commands, actions);
         if entry.is_dir() && ui.button("Open in background tab").clicked() {
             actions.push(Action::Open(side, entry.clone(), true));
             ui.close();
@@ -1364,6 +1369,53 @@ fn row_interaction(
         }
         ui.separator();
         dialogs::entry_menu(ui, side, entry, actions);
+    });
+}
+
+fn command_entries<'a>(tab: &'a Tab, entry: &'a Entry) -> Vec<&'a Entry> {
+    if tab.is_marked(&entry.path) {
+        tab.marked_entries().collect()
+    } else {
+        vec![entry]
+    }
+}
+
+fn custom_commands_menu(
+    ui: &mut Ui,
+    side: Side,
+    tab: &Tab,
+    entry: &Entry,
+    commands: &[engine::CustomCommand],
+    actions: &mut Vec<Action>,
+) {
+    if commands.is_empty() || entry.archive.is_some() {
+        return;
+    }
+
+    let entries = command_entries(tab, entry);
+    let mut available = commands
+        .iter()
+        .filter(|command| {
+            command.validate().is_ok()
+                && !entries.is_empty()
+                && entries.iter().all(|entry| command.matches(entry))
+        })
+        .peekable();
+    if available.peek().is_none() {
+        return;
+    }
+
+    crate::submenu(ui, "Commands", |ui| {
+        for command in available {
+            if ui.button(command.name.trim()).clicked() {
+                let operation = engine::Operation::CustomCommand {
+                    command: command.clone(),
+                    paths: entries.iter().map(|entry| entry.path.clone()).collect(),
+                };
+                actions.push(Action::Command(Command::QueueFor(side, operation, false)));
+                ui.close();
+            }
+        }
     });
 }
 

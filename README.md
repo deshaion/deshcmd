@@ -102,6 +102,18 @@ On Windows, choose **Tools → Add DeshCmd to Start Menu** or run the executable
 
 This version supports local files, mounted locations, archives, and virtual path lists. See [Features.md](Features.md) for the broader feature inventory. The deshcmd workspace and bookmark interchange format is JSON. The integrity tools support 22 checksum options, including SFV. HAVAL and native ACL editing remain outside this version. Trash, volume discovery, and system clipboard behavior depend on the desktop. Linux/X11 is the verified desktop target.
 
+### Run commands on selected items
+
+In **Settings → File operations → Commands**, choose **Add command**, give it a name, choose **Files**, **Folders**, or **Files and folders**, then enter a command or multiline script. Click **Apply**, then **Save**. Right-click a marked item and choose your command from **Commands**. Right-clicking an unmarked item targets that item alone. A command is available when it applies to every item being targeted. Archive members need to be extracted before they can be passed to a command.
+
+DeshCmd runs the script once per item, in sequence, from the item's parent folder. The shell variable `$file` holds the full path. On Linux and macOS, scripts use `/bin/sh`. Quote the variable as `"$file"` to keep spaces and wildcard characters in the path intact. For example, with 7-Zip installed, this creates a separate archive for each selected item.
+
+```sh
+7za a "$file.7z" "$file"
+```
+
+On Windows, scripts use Windows PowerShell. You can use `& 'C:\Path\To\7z.exe' a "${file}.7z" $file` or call a script such as `& 'C:\Scripts\process.ps1' $file`. Use **Queue** to follow progress and inspect failures. Commands run without a terminal, so write any output you want to keep to a file. On Windows, pausing takes effect between items, and cancelling stops the PowerShell process and skips the remaining items. Programs launched by PowerShell may continue running.
+
 ## Archives and packages
 
 Install 7-Zip and put `7zz`, `7z`, or `7za` on your PATH. On Windows, DeshCmd also looks in the default 7-Zip installation folder. Set `DESHCMD_7ZIP` to use a specific executable.

@@ -166,6 +166,8 @@ impl Effects {
                     }
                 }
             }
+            // Scripts can change paths beyond their input and working directory.
+            Operation::CustomCommand { .. } => effects.uncertain = true,
             Operation::ReplaceContent { files, .. } => {
                 for file in files {
                     add(&file.path, Item);

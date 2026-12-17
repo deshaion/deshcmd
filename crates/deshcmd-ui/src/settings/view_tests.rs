@@ -43,6 +43,7 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
         Page::Visibility,
         Page::Sorting,
         Page::Columns,
+        Page::Commands,
     ] {
         app.preferences.as_mut().unwrap().page = page;
         let shapes = render_settings(&mut app);
@@ -68,6 +69,15 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
     assert!(!app.engine.settings.show_hidden);
 
     draft.workspace.ignore = "*.tmp".into();
+    let command = deshcmd_engine::CustomCommand {
+        name: "Process files".into(),
+        script: String::new(),
+        targets: deshcmd_engine::CommandTargets::Files,
+    };
+    draft.workspace.custom_commands.push(command);
+    assert!(app.save_settings(&draft, &ctx).is_err());
+    assert!(app.engine.settings.custom_commands.is_empty());
+    draft.workspace.custom_commands[0].script = "echo \"$file\"".into();
     draft.workspace.show_hidden = true;
     draft.workspace.natural_sort = false;
     draft.workspace.stacked = true;
@@ -89,6 +99,15 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
     app.save_settings(&draft, &ctx).unwrap();
     crate::tests::settle(&mut app);
     assert!(app.engine.settings.stacked);
+    let stored = serde_json::to_string(&app.engine.snapshot()).unwrap();
+    let restored: Settings = serde_json::from_str(&stored).unwrap();
+    assert_eq!(restored.custom_commands, draft.workspace.custom_commands);
+    assert!(
+        serde_json::from_str::<Settings>("{}")
+            .unwrap()
+            .custom_commands
+            .is_empty()
+    );
     assert_eq!(app.engine.settings.split, 0.6);
     assert!(app.interface.tree && app.interface.show_places);
     assert_eq!(app.persistent_inline_filters(), [true; 2]);

@@ -2270,3 +2270,120 @@ fn review_history_preview_keeps_the_committed_action_target_visible() {
     assert!(frame_contains(&output.shapes, "cached-item.txt"));
     assert!(frame_contains(&output.shapes, "committed-item.txt"));
 }
+
+#[test]
+fn commands_menu_queues_the_marked_selection_and_filters_by_type() {
+    use engine::{CommandTargets, CustomCommand};
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let folder = root.join("fixture-folder");
+    let file = root.join("fixture-file.txt");
+    let unmarked = root.join("unmarked.txt");
+    std::fs::create_dir(&folder).unwrap();
+    for path in [&file, &unmarked] {
+        std::fs::write(path, []).unwrap();
+    }
+
+    let ctx = egui::Context::default();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &creation,
+        Box::new(TestDesktop::default()),
+        root.clone(),
+        [root.clone(), root],
+        true,
+    );
+    app.engine.settings.custom_commands = [
+        ("Run for files", CommandTargets::Files),
+        ("Run for folders", CommandTargets::Folders),
+        ("Run for both", CommandTargets::Both),
+    ]
+    .map(|(name, targets)| CustomCommand {
+        name: name.into(),
+        script: "exit 0".into(),
+        targets,
+    })
+    .to_vec();
+
+    settle(&mut app);
+    for path in [&file, &folder] {
+        app.engine.dispatch(Command::Select(
+            Side::Left,
+            path.clone(),
+            engine::Select::Toggle,
+        ));
+    }
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut draw = |app: &mut App, events, expected: &str| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1100., 650.))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.ui(ui, &mut frame),
+        );
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .find_map(|shape| match shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == expected => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+    };
+    let mut click = |app: &mut App, target: &str, button, excluded: &[&str]| {
+        for name in excluded {
+            assert!(draw(app, vec![], name).is_none(), "unexpected {name}");
+        }
+        let pos = draw(app, vec![], target).unwrap_or_else(|| panic!("missing {target}"));
+        draw(app, vec![egui::Event::PointerMoved(pos)], "");
+        for pressed in [true, false] {
+            draw(
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                "",
+            );
+        }
+    };
+    click(
+        &mut app,
+        "fixture-file.txt",
+        egui::PointerButton::Secondary,
+        &[],
+    );
+    click(&mut app, "Commands", egui::PointerButton::Primary, &[]);
+    click(
+        &mut app,
+        "Run for both",
+        egui::PointerButton::Primary,
+        &["Run for files", "Run for folders"],
+    );
+    assert!(!egui::Popup::is_any_open(&ctx));
+    assert_eq!(app.engine.jobs.last().unwrap().paths.items, [folder, file]);
+    settle(&mut app);
+
+    click(
+        &mut app,
+        "unmarked.txt",
+        egui::PointerButton::Secondary,
+        &[],
+    );
+    click(&mut app, "Commands", egui::PointerButton::Primary, &[]);
+    click(
+        &mut app,
+        "Run for files",
+        egui::PointerButton::Primary,
+        &["Run for folders"],
+    );
+    assert_eq!(app.engine.jobs.last().unwrap().paths.items, [unmarked]);
+    settle(&mut app);
+}
