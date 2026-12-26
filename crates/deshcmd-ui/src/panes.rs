@@ -1874,7 +1874,11 @@ fn show_preview(
             actions.push(Action::Tool(source, Tool::Statistics));
         }
     } else {
+        if let Some(notice) = previews.focus_notice() {
+            ui.label(label(notice, 12., SUB));
+        }
         let preview_started = previews.focus_started();
+        let plugin_generation = previews.focus_plugin_generation();
         match previews.get(entry, QUICK_PIXELS) {
             Some(CachedPreview::Image(texture, size)) => {
                 let bounds = ui.available_size() - vec2(4., 10.);
@@ -1905,6 +1909,36 @@ fn show_preview(
                     egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .show(&mut ui, |ui| show_text(ui, id, text, font, false))
+                        .inner,
+                );
+            }
+            Some(CachedPreview::Interactive(frame)) => {
+                let frame = frame.clone();
+                return previews.show_interactive(&mut ui, entry, frame);
+            }
+            Some(CachedPreview::Audio(info)) => {
+                let info = info.clone();
+                previews.show_audio(&mut ui, entry, &info);
+            }
+            Some(CachedPreview::Page(first)) => {
+                let first = first.clone();
+                previews.show_page(&mut ui, entry, &first);
+            }
+            Some(CachedPreview::Document(blocks)) => {
+                let id = ui.scope_id().with((
+                    "plugin-document",
+                    plugin_generation,
+                    &entry.path,
+                    entry.modified,
+                    entry.size,
+                ));
+                return Some(
+                    egui::ScrollArea::vertical()
+                        .id_salt(id)
+                        .auto_shrink([false, false])
+                        .show(&mut ui, |ui| {
+                            crate::text_preview::show_document(ui, id, blocks)
+                        })
                         .inner,
                 );
             }

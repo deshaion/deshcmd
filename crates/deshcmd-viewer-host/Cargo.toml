@@ -1,0 +1,17 @@
+[package]
+name = "deshcmd-viewer-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deshcmd-viewer-abi.workspace = true
+libloading = "0.8.9"
+goblin = "0.10"
+serde.workspace = true
+serde_json = "1"
+blake3 = "1"
+walkdir = "2"
+
+[dev-dependencies]
+tempfile = "3"

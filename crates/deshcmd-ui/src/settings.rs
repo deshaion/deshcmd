@@ -1,4 +1,5 @@
 mod open_with;
+pub(crate) mod plugins;
 
 use deshcmd_engine::{Column, Command, MAX_PARALLEL_WORKERS, Settings, Side};
 use eframe::egui::{self, Align, Id, Layout, Ui, gui_zoom::kb_shortcuts, vec2};
@@ -46,6 +47,7 @@ enum Page {
     Interface,
     Panels,
     TextPreview,
+    Plugins,
     Navigation,
     Operations,
     Transfers,
@@ -61,6 +63,7 @@ impl Page {
         match self {
             Self::Interface => "Interface",
             Self::Panels => "Panels",
+            Self::Plugins => "Plugins",
             Self::TextPreview => "Text Preview",
             Self::Navigation => "Navigation",
             Self::Operations => "Queue",
@@ -87,6 +90,7 @@ pub(crate) struct Preferences {
     page: Page,
     error: Option<String>,
     open_with: open_with::CommandSettings,
+    pub(crate) plugins: plugins::PluginPreferences,
 }
 
 impl Preferences {
@@ -95,7 +99,7 @@ impl Preferences {
         ui.spacing_mut().interact_size.y = 21.;
         for (group, pages) in [
             ("Appearance", &[Page::Interface, Page::Panels][..]),
-            ("Quick View", &[Page::TextPreview][..]),
+            ("Quick View", &[Page::TextPreview, Page::Plugins][..]),
             ("Workspace", &[Page::Navigation][..]),
             (
                 "File operations",
@@ -126,9 +130,10 @@ impl Preferences {
         }
     }
 
-    fn page(&mut self, ui: &mut Ui) {
+    fn page(&mut self, ui: &mut Ui, plugins: &mut plugins::Plugins) {
         ui.heading(self.page.title());
         match self.page {
+            Page::Plugins => plugins.show(ui, &mut self.plugins),
             Page::OpenWith => self.open_with.table(ui, &self.workspace.open_with_commands),
             Page::Interface => {
                 ui.label("Interface zoom");
@@ -311,6 +316,7 @@ impl App {
             page: Page::Interface,
             error: None,
             open_with: open_with::CommandSettings::default(),
+            plugins: self.plugins.preferences.clone(),
         });
     }
 
@@ -370,13 +376,13 @@ impl App {
                         |ui| {
                             if preferences.page == Page::OpenWith {
                                 ui.set_height(height);
-                                preferences.page(ui);
+                                preferences.page(ui, &mut self.plugins);
                             } else {
                                 egui::ScrollArea::vertical()
                                     .id_salt(("settings-page", preferences.page.title()))
                                     .max_height(height)
                                     .auto_shrink([false, false])
-                                    .show(ui, |ui| preferences.page(ui));
+                                    .show(ui, |ui| preferences.page(ui, &mut self.plugins));
                             }
                         },
                     );
@@ -462,6 +468,10 @@ impl App {
         self.interface.show_bottom_bar = preferences.show_bottom_bar;
         self.interface.alternate_columns = preferences.alternate_columns;
         self.interface.text_preview_style = preferences.text_preview_style;
+        if self.plugins.preferences != preferences.plugins {
+            self.plugins.preferences.clone_from(&preferences.plugins);
+            self.previews.set_providers(self.plugins.providers());
+        }
         ctx.set_zoom_factor(zoom_factor(preferences.zoom));
         if self.interface.ui_font != preferences.ui_font {
             self.interface.ui_font = preferences.ui_font;

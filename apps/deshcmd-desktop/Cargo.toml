@@ -13,6 +13,7 @@ standalone-updater = [
 [dependencies]
 deshcmd-ui.workspace = true
 deshcmd-engine.workspace = true
+deshcmd-viewer-host.workspace = true
 eframe.workspace = true
 rfd = "0.17"
 open = "5"

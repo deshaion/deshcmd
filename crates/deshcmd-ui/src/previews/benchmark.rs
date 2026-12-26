@@ -8,22 +8,36 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 #[test]
-#[ignore = "requires six local JPEG fixtures and a release build"]
+#[ignore = "requires six local JPEG or PDF fixtures and a release build"]
 fn quick_view_prefetch_latency() {
     let directory = PathBuf::from(std::env::var_os("DESHCMD_PREVIEW_BENCH_DIR").unwrap());
+    let pdf_root = std::env::var_os("DESHCMD_PREVIEW_BENCH_PLUGIN_ROOT").map(PathBuf::from);
+    let extension = if pdf_root.is_some() { "pdf" } else { "jpg" };
     let mut files: Vec<_> = std::fs::read_dir(&directory)
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "jpg"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == extension))
         .collect();
     files.sort();
     assert!(files.len() > LOOKAHEAD + 1);
+    let pdf = pdf_root.map(|root| {
+        let catalog = deshcmd_viewer_host::Catalog::scan(&[root]);
+        let registry = catalog.registry(|_| true);
+        let package = registry.resolve(&files[0], None).unwrap().clone();
+        // SAFETY: The operator points the benchmark at their trusted PDF build.
+        let viewer = unsafe {
+            deshcmd_viewer_host::native::NativeViewer::load(&package, &package.fingerprint)
+        }
+        .unwrap();
+        (package, viewer)
+    });
     #[derive(Default)]
     struct Measurements {
         samples: Vec<f64>,
         cancellation_ms: f64,
         hits: usize,
         peak: usize,
+        duplicate_decodes: usize,
     }
 
     for scenario in ["open_after_pause", "sequential", "rapid_stop", "jump"] {
@@ -37,6 +51,7 @@ fn quick_view_prefetch_latency() {
                     cancellation_ms,
                     hits,
                     peak,
+                    duplicate_decodes,
                 } = &mut measurements[usize::from(prefetch)];
                 let ctx = egui::Context::default();
                 let creation = eframe::CreationContext::_new_kittest(ctx.clone());
@@ -49,24 +64,46 @@ fn quick_view_prefetch_latency() {
                 );
                 let (send, starts) = mpsc::channel();
                 let (finish, finishes) = mpsc::channel();
+                let (builtin_send, builtin_finish) = (send.clone(), finish.clone());
                 app.previews = Previews::with_decoder(
                     ctx.clone(),
                     Arc::new(move |key, kind, _, cancel| {
-                        let _ = send.send(key.path.clone());
+                        let _ = builtin_send.send(key.path.clone());
                         let preview =
                             engine::preview_cancellable(&key.path, kind, key.pixels, cancel);
-                        let _ = finish.send((key.path.clone(), Instant::now()));
+                        let _ = builtin_finish.send((key.path.clone(), Instant::now()));
                         preview
                     }),
                 );
                 app.previews.prefetch = prefetch;
                 settle(&mut app);
+                if let Some((package, viewer)) = &pdf {
+                    // SAFETY: The benchmark operator selected this package above.
+                    let mut provider = unsafe { Provider::native(package.clone()) };
+                    provider
+                        .native
+                        .as_ref()
+                        .unwrap()
+                        .set(Ok(viewer.clone()))
+                        .ok()
+                        .unwrap();
+                    let decode = provider.decode;
+                    provider.decode = Box::new(move |key, speculative, cancel| {
+                        let _ = send.send(key.path.clone());
+                        let snapshot = decode(key, speculative, cancel);
+                        let _ = finish.send((key.path.clone(), Instant::now()));
+                        snapshot
+                    });
+                    app.previews
+                        .set_providers(HashMap::from([(extension.into(), Arc::new(provider))]));
+                }
+                let mut observed = Vec::new();
                 if scenario != "open_after_pause" {
                     app.apply(Action::ToggleQuick(Side::Left), &ctx);
                 }
                 let mut frame = eframe::Frame::_new_kittest();
                 let mut draw = |app: &mut App, target: &PathBuf| {
-                    let output = ctx.run_ui(
+                    let mut output = ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(
                                 egui::Pos2::ZERO,
@@ -79,7 +116,8 @@ fn quick_view_prefetch_latency() {
                             app.ui(ui, &mut frame);
                         },
                     );
-                    *peak = (*peak).max(app.previews.warm_bytes);
+                    output.textures_delta.clear();
+                    *peak = (*peak).max(app.previews.warm_bytes + app.previews.cached_bytes);
                     let Some(entry) = app
                         .engine
                         .tab(Side::Left)
@@ -88,10 +126,16 @@ fn quick_view_prefetch_latency() {
                     else {
                         return false;
                     };
-                    let Some(CachedPreview::Image(handle, _)) =
-                        app.previews.get(entry, QUICK_PIXELS)
-                    else {
-                        return false;
+                    let handle = match app.previews.get(entry, QUICK_PIXELS) {
+                        Some(CachedPreview::Image(handle, _)) => handle,
+                        Some(CachedPreview::Page(first)) => &first.texture,
+                        Some(CachedPreview::Interactive(frame)) => {
+                            let Some(texture) = frame.texture() else {
+                                return false;
+                            };
+                            texture
+                        }
+                        _ => return false,
                     };
                     ctx.tessellate(output.shapes, output.pixels_per_point).iter().any(|shape| {
                         matches!(&shape.primitive, egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == handle.id())
@@ -133,7 +177,11 @@ fn quick_view_prefetch_latency() {
                     _ => {
                         if prefetch {
                             let deadline = Instant::now() + Duration::from_secs(3);
-                            while !starts.try_iter().any(|path| path == *b) {
+                            loop {
+                                observed.extend(starts.try_iter());
+                                if observed.contains(b) {
+                                    break;
+                                }
                                 assert!(Instant::now() < deadline);
                                 draw(&mut app, a);
                                 std::thread::sleep(Duration::from_millis(1));
@@ -160,6 +208,12 @@ fn quick_view_prefetch_latency() {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 samples.push(start.elapsed().as_secs_f64() * 1000.);
+                observed.extend(starts.try_iter());
+                *duplicate_decodes += observed
+                    .iter()
+                    .filter(|path| *path == target)
+                    .count()
+                    .saturating_sub(1);
                 if scenario == "jump" && prefetch {
                     loop {
                         let (path, completed) =
@@ -181,12 +235,13 @@ fn quick_view_prefetch_latency() {
                 cancellation_ms,
                 hits,
                 peak,
+                duplicate_decodes,
             },
         ) in [false, true].into_iter().zip(measurements)
         {
             samples.sort_by(f64::total_cmp);
             eprintln!(
-                "{scenario} prefetch={prefetch} median_ms={:.1} max_ms={:.1} ready_hits={hits} peak_sampled_bytes={peak} max_obsolete_decode_ms={cancellation_ms:.1}",
+                "{extension} {scenario} prefetch={prefetch} median_ms={:.1} p95_ms={:.1} ready_hits={hits} peak_cached_bytes={peak} duplicate_target_decodes={duplicate_decodes} max_obsolete_decode_ms={cancellation_ms:.1}",
                 samples[samples.len() / 2],
                 samples.last().unwrap()
             );

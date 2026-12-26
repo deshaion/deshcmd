@@ -30,6 +30,19 @@ pub enum UiFont {
 }
 
 const UBUNTU_LIGHT: &str = "Ubuntu-Light";
+const PROPORTIONAL_STRONG: &str = "Proportional Strong";
+const MONOSPACE_STRONG: &str = "Monospace Strong";
+
+pub(crate) fn strong_text_format(format: &mut egui::TextFormat) {
+    let family = if format.font_id.family == FontFamily::Monospace {
+        MONOSPACE_STRONG
+    } else {
+        PROPORTIONAL_STRONG
+    };
+    format.font_id.family = FontFamily::Name(family.into());
+    // Ubuntu uses a weight axis. DejaVu uses a separate static bold face.
+    format.coords.push(b"wght", 700.);
+}
 
 impl UiFont {
     pub fn name(self) -> &'static str {
@@ -71,6 +84,31 @@ pub fn set_ui_font(context: &egui::Context, font: UiFont) {
             .entry(FontFamily::Proportional)
             .or_default()
             .insert(0, mono.into());
+    }
+    let ubuntu_strong = "Ubuntu Variable";
+    let mono_strong = "DejaVu Sans Mono Bold";
+    fonts.font_data.insert(
+        ubuntu_strong.into(),
+        FontData::from_static(include_bytes!("../assets/Ubuntu-Variable.ttf")).into(),
+    );
+    fonts.font_data.insert(
+        mono_strong.into(),
+        FontData::from_static(include_bytes!("../assets/DejaVuSansMono-Bold.ttf")).into(),
+    );
+    for (name, normal, strong) in [
+        (
+            PROPORTIONAL_STRONG,
+            FontFamily::Proportional,
+            match font {
+                UiFont::UbuntuLight => ubuntu_strong,
+                UiFont::DejaVuSansMono => mono_strong,
+            },
+        ),
+        (MONOSPACE_STRONG, FontFamily::Monospace, mono_strong),
+    ] {
+        let mut faces = fonts.families[&normal].clone();
+        faces.insert(0, strong.into());
+        fonts.families.insert(FontFamily::Name(name.into()), faces);
     }
     context.set_fonts(fonts);
 }

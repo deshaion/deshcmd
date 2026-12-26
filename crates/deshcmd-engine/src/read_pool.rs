@@ -43,26 +43,38 @@ impl Cancellation {
     }
 }
 
-type Task<R> = Box<dyn FnOnce(&Cancellation) -> R + Send>;
+type Task<R, S> = Box<dyn FnOnce(&mut S, &Cancellation) -> R + Send>;
 
-struct State<K, R> {
+struct State<K, R, S> {
     closed: bool,
-    pending: VecDeque<(K, Task<R>)>,
+    pending: VecDeque<(K, Task<R, S>)>,
     running: Vec<(usize, K, Cancellation)>,
     ready: Vec<(K, R)>,
 }
 
-struct Shared<K, R> {
-    state: Mutex<State<K, R>>,
+struct Shared<K, R, S> {
+    state: Mutex<State<K, R, S>>,
     changed: Condvar,
     workers: usize,
     capacity: usize,
 }
 
-pub struct ReadPool<K, R>(Arc<Shared<K, R>>);
+pub struct ReadPool<K, R, S = ()>(Arc<Shared<K, R, S>>);
 
 impl<K: Copy + Eq + Send + 'static, R: Send + 'static> ReadPool<K, R> {
     pub fn new(workers: usize, capacity: usize, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self::with_worker_state(workers, capacity, wake, || ())
+    }
+}
+
+impl<K: Copy + Eq + Send + 'static, R: Send + 'static, S: 'static> ReadPool<K, R, S> {
+    /// Construct and drop state on each worker, including thread-affine resources.
+    pub fn with_worker_state(
+        workers: usize,
+        capacity: usize,
+        wake: Arc<dyn Fn() + Send + Sync>,
+        init: impl FnOnce() -> S + Send + Clone + 'static,
+    ) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 closed: false,
@@ -77,7 +89,9 @@ impl<K: Copy + Eq + Send + 'static, R: Send + 'static> ReadPool<K, R> {
         for worker in 0..workers {
             let shared = shared.clone();
             let wake = wake.clone();
+            let init = init.clone();
             std::thread::spawn(move || {
+                let mut worker_state = init();
                 loop {
                     let mut state = shared
                         .changed
@@ -99,7 +113,7 @@ impl<K: Copy + Eq + Send + 'static, R: Send + 'static> ReadPool<K, R> {
                         shared.changed.notify_all();
                     }
                     drop(state);
-                    let result = task(&token);
+                    let result = task(&mut worker_state, &token);
                     let mut state = shared.state.lock().unwrap();
                     state.running.retain(|(active, _, _)| *active != worker);
                     let notify = if token.cancelled() || state.closed {
@@ -129,6 +143,23 @@ impl<K: Copy + Eq + Send + 'static, R: Send + 'static> ReadPool<K, R> {
         key: K,
         reserve: usize,
         run: impl FnOnce(&Cancellation) -> R + Send + 'static,
+    ) -> bool {
+        self.submit_with_state_reserving(key, reserve, move |_, cancel| run(cancel))
+    }
+
+    pub fn submit_with_state(
+        &self,
+        key: K,
+        run: impl FnOnce(&mut S, &Cancellation) -> R + Send + 'static,
+    ) -> bool {
+        self.submit_with_state_reserving(key, 0, run)
+    }
+
+    fn submit_with_state_reserving(
+        &self,
+        key: K,
+        reserve: usize,
+        run: impl FnOnce(&mut S, &Cancellation) -> R + Send + 'static,
     ) -> bool {
         self.retain(|old| old != key);
         let mut state = self.0.state.lock().unwrap();
@@ -200,7 +231,7 @@ impl<K: Copy + Eq + Send + 'static, R: Send + 'static> ReadPool<K, R> {
     }
 }
 
-impl<K, R> Drop for ReadPool<K, R> {
+impl<K, R, S> Drop for ReadPool<K, R, S> {
     fn drop(&mut self) {
         let (pending, ready) = {
             let mut state = self.0.state.lock().unwrap();
@@ -273,6 +304,38 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_ne!(first[0].0, second[0].0);
         assert_eq!(second[0].1, 100);
+    }
+
+    #[test]
+    fn replaces_a_blocked_stateful_job_and_cleans_up_on_its_worker() {
+        let timeout = Duration::from_secs(5);
+        let (wake, wakes) = mpsc::channel();
+        let pool = ReadPool::with_worker_state(
+            1,
+            1,
+            Arc::new(move || {
+                let _ = wake.send(());
+            }),
+            || None::<std::rc::Rc<std::thread::ThreadId>>,
+        );
+        let (started, starts) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        assert!(pool.submit_with_state((), move |state, token| {
+            *state = Some(std::rc::Rc::new(std::thread::current().id()));
+            started.send(()).unwrap();
+            gate.recv_timeout(timeout).unwrap();
+            assert!(token.cancelled());
+            false
+        }));
+        starts.recv_timeout(timeout).unwrap();
+        assert!(pool.submit_with_state((), |state, _| {
+            let owner = state.take().unwrap();
+            assert_eq!(*owner, std::thread::current().id());
+            true
+        }));
+        release.send(()).unwrap();
+        wakes.recv_timeout(timeout).unwrap();
+        assert_eq!(pool.drain(), vec![((), true)]);
     }
 
     #[test]
