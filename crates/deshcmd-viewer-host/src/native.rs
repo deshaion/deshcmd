@@ -1,0 +1,734 @@
+//! Worker-side loading and validation for explicitly approved native viewers.
+use crate::{Package, Prefetch, read_package};
+use deshcmd_viewer_abi as abi;
+use libloading::Library;
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    mem::{offset_of, size_of},
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::{Path, PathBuf},
+    ptr::{self, NonNull},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
+const MAX_BLOCKS: usize = 4096;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadError {
+    ApprovalChanged,
+    RestartRequired,
+    LibraryAlias,
+    Dependencies(String),
+    Io(String),
+    Library(String),
+    Incompatible(&'static str),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PreviewError {
+    Skip,
+    Unsupported,
+    Cancelled,
+    Limit,
+    Plugin,
+    InvalidOutput,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    Paragraph,
+    Heading,
+    Code,
+    ListItem,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub text: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Snapshot {
+    Document(Vec<Block>),
+    Surface {
+        width: u32,
+        height: u32,
+        stride: u32,
+        rgba: Vec<u8>,
+    },
+}
+
+pub struct PreviewRequest<'a> {
+    pub path: &'a Path,
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub scale_milli: u32,
+    pub max_bytes: u64,
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+#[derive(Clone, Copy)]
+struct Calls {
+    prepare: abi::Render,
+    prefetch: Option<abi::Render>,
+    session: Option<(abi::Open, abi::Step, abi::Close)>,
+    views: u64,
+    concurrent: bool,
+}
+
+struct Resident {
+    _library: Library,
+    identity: usize,
+    calls: Result<Calls, LoadError>,
+    fingerprint: String,
+    gate: Arc<Gate>,
+}
+
+#[derive(Default)]
+struct Gate {
+    serial: Mutex<()>,
+    invalid: AtomicBool,
+}
+
+// Retain even incompatible binaries after loading because initialization may
+// have started background work. Updates to a loaded path require restarting.
+static RESIDENT: OnceLock<Mutex<HashMap<PathBuf, Resident>>> = OnceLock::new();
+
+pub struct NativeViewer {
+    calls: Calls,
+    gate: Arc<Gate>,
+    prefetch_enabled: bool,
+}
+
+impl NativeViewer {
+    /// Revalidate the package immediately before opening its native library.
+    ///
+    /// # Safety
+    /// The caller must trust the native code, its dependencies and the package
+    /// location. A fingerprint records approval and cannot provide isolation.
+    /// Call on a worker because hashing and library initialization can block.
+    pub unsafe fn load(package: &Package, approved_fingerprint: &str) -> Result<Self, LoadError> {
+        if package.fingerprint != approved_fingerprint
+            || package.directory.canonicalize().ok().as_ref() != Some(&package.directory)
+        {
+            return Err(LoadError::ApprovalChanged);
+        }
+        let current = read_package(&package.directory).map_err(|e| LoadError::Io(e.to_string()))?;
+        if current.fingerprint != approved_fingerprint || current.library != package.library {
+            return Err(LoadError::ApprovalChanged);
+        }
+        let mut libraries = RESIDENT
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| LoadError::Library("library registry unavailable".into()))?;
+        if !libraries.contains_key(&current.library) {
+            super::dependencies::validate(&current.library)?;
+            // SAFETY: The caller explicitly authorizes this native package.
+            let (library, identity) = unsafe { open_library(&current.library) }
+                .map_err(|e| LoadError::Library(e.to_string()))?;
+            if libraries
+                .values()
+                .any(|resident| resident.identity == identity)
+            {
+                return Err(LoadError::LibraryAlias);
+            }
+            // SAFETY: Query the trusted module before publishing any callbacks.
+            let calls = unsafe { query_library(&library, &current) };
+            libraries.insert(
+                current.library.clone(),
+                Resident {
+                    _library: library,
+                    identity,
+                    calls,
+                    fingerprint: current.fingerprint.clone(),
+                    gate: Arc::default(),
+                },
+            );
+        }
+        let resident = &libraries[&current.library];
+        if resident.fingerprint != current.fingerprint {
+            return Err(LoadError::RestartRequired);
+        }
+        let calls = resident.calls.clone()?;
+        let prefetch_enabled =
+            current.prefetch == Prefetch::Nearby && calls.concurrent && calls.prefetch.is_some();
+        Ok(Self {
+            calls,
+            gate: Arc::clone(&resident.gate),
+            prefetch_enabled,
+        })
+    }
+
+    pub fn supports_prefetch(&self) -> bool {
+        self.prefetch_enabled
+    }
+    pub fn supports_sessions(&self) -> bool {
+        self.calls.session.is_some()
+    }
+
+    pub fn prepare(&self, request: &PreviewRequest<'_>) -> Result<Snapshot, PreviewError> {
+        self.render(request, |raw, sink| {
+            // SAFETY: Both ABI records and callbacks stay live through this call.
+            unsafe { (self.calls.prepare)(raw, sink) }
+        })
+    }
+
+    pub fn prefetch(&self, request: &PreviewRequest<'_>) -> Result<Snapshot, PreviewError> {
+        let Some(prefetch) = self.calls.prefetch.filter(|_| self.prefetch_enabled) else {
+            return Err(PreviewError::Skip);
+        };
+        self.render(request, |raw, sink| {
+            // SAFETY: Both ABI records and callbacks stay live through this call.
+            unsafe { prefetch(raw, sink) }
+        })
+    }
+
+    pub fn open(&self, request: &PreviewRequest<'_>) -> Result<ViewerSession<'_>, PreviewError> {
+        let (open, step, close) = self.calls.session.ok_or(PreviewError::Unsupported)?;
+        let _lock = self.lock()?;
+        let raw = RawRequest::new(request, self.calls.views)?;
+        let mut handle = ptr::null_mut();
+        // SAFETY: Request and writable output slot are live through the call.
+        let code = unsafe { open(&raw.record(), &mut handle) };
+        let handle = NonNull::new(handle);
+        let handle = match (status(code), handle) {
+            (Ok(()), Some(handle)) => handle,
+            (Err(error), None) if error != PreviewError::InvalidOutput => return Err(error),
+            _ => {
+                self.gate.invalid.store(true, Ordering::Relaxed);
+                return Err(PreviewError::InvalidOutput);
+            }
+        };
+        let session = ViewerSession {
+            viewer: self,
+            handle,
+            step,
+            close,
+        };
+        // Drop the serialization guard before session cleanup can acquire it.
+        drop(_lock);
+        if cancelled(request) {
+            return Err(PreviewError::Cancelled);
+        }
+        Ok(session)
+    }
+
+    fn lock(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>, PreviewError> {
+        let guard = if self.calls.concurrent {
+            None
+        } else {
+            Some(self.gate.serial.lock().map_err(|_| PreviewError::Plugin)?)
+        };
+        if self.gate.invalid.load(Ordering::Relaxed) {
+            return Err(PreviewError::InvalidOutput);
+        }
+        Ok(guard)
+    }
+
+    fn render(
+        &self,
+        request: &PreviewRequest<'_>,
+        call: impl FnOnce(&abi::Request, &abi::Sink) -> u32,
+    ) -> Result<Snapshot, PreviewError> {
+        let _lock = self.lock()?;
+        let raw = RawRequest::new(request, self.calls.views)?;
+        let mut output = Output {
+            remaining: raw.budget,
+            views: self.calls.views,
+            dimensions: (request.width, request.height),
+            snapshot: None,
+            failure: None,
+        };
+        let sink = abi::Sink {
+            size: size_of::<abi::Sink>() as u32,
+            context: ptr::from_mut(&mut output).cast(),
+            block: Some(block),
+            surface: Some(surface),
+        };
+        let code = call(&raw.record(), &sink);
+        let result = match output.failure {
+            Some(error) => Err(error),
+            None if cancelled(request) => Err(PreviewError::Cancelled),
+            None => status(code).and_then(|()| output.snapshot.ok_or(PreviewError::InvalidOutput)),
+        };
+        if result == Err(PreviewError::InvalidOutput) {
+            self.gate.invalid.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+/// Keep a session on the worker that opened it. Each step is exclusive.
+pub struct ViewerSession<'a> {
+    viewer: &'a NativeViewer,
+    handle: NonNull<c_void>,
+    step: abi::Step,
+    close: abi::Close,
+}
+
+pub enum ViewerEvent {
+    Action { id: u64, value: i64 },
+    Resize,
+    Tick,
+}
+
+impl ViewerSession<'_> {
+    pub fn step(
+        &mut self,
+        request: &PreviewRequest<'_>,
+        event: ViewerEvent,
+    ) -> Result<Snapshot, PreviewError> {
+        let (kind, action, value) = match event {
+            ViewerEvent::Action { id, value } => (abi::ACTION, id, value),
+            ViewerEvent::Resize => (abi::RESIZE, 0, 0),
+            ViewerEvent::Tick => (abi::TICK, 0, 0),
+        };
+        let event = abi::Event {
+            size: size_of::<abi::Event>() as u32,
+            kind,
+            action,
+            value,
+        };
+        self.viewer.render(request, |raw, sink| {
+            // SAFETY: The records are live and this caller exclusively owns the handle.
+            unsafe { (self.step)(self.handle.as_ptr(), raw, &event, sink) }
+        })
+    }
+}
+
+impl Drop for ViewerSession<'_> {
+    fn drop(&mut self) {
+        let _serial = (!self.viewer.calls.concurrent).then(|| {
+            self.viewer
+                .gate
+                .serial
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
+        // SAFETY: This handle was returned by open and is owned by this session.
+        unsafe { (self.close)(self.handle.as_ptr()) };
+    }
+}
+
+#[cfg(windows)]
+unsafe fn open_library(path: &Path) -> Result<(Library, usize), libloading::Error> {
+    use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library as WindowsLibrary};
+    // SAFETY: The approved viewer is absolute. Imports use the OS runtime search.
+    let library = unsafe { WindowsLibrary::load_with_flags(path, LOAD_LIBRARY_SEARCH_SYSTEM32) }?;
+    let handle = library.into_raw();
+    // SAFETY: Restore ownership of the live handle returned by into_raw.
+    Ok((
+        unsafe { WindowsLibrary::from_raw(handle) }.into(),
+        handle as usize,
+    ))
+}
+
+#[cfg(unix)]
+unsafe fn open_library(path: &Path) -> Result<(Library, usize), libloading::Error> {
+    use libloading::os::unix::{Library as UnixLibrary, RTLD_LOCAL, RTLD_NOW};
+    // SAFETY: Caller approves the package and dependency validation succeeded.
+    let library = unsafe { UnixLibrary::open(Some(path), RTLD_NOW | RTLD_LOCAL) }?;
+    let handle = library.into_raw();
+    // SAFETY: Restore ownership of the live handle returned by into_raw.
+    Ok((
+        unsafe { UnixLibrary::from_raw(handle) }.into(),
+        handle as usize,
+    ))
+}
+
+unsafe fn query_library(library: &Library, package: &Package) -> Result<Calls, LoadError> {
+    // SAFETY: The agreed symbol has the v1 query signature and returns a static table.
+    let query = unsafe { library.get::<abi::Query>(abi::SYMBOL) }
+        .map_err(|e| LoadError::Library(e.to_string()))?;
+    unsafe { read_table(query(), package) }
+}
+
+unsafe fn read_table(table: *const abi::Header, package: &Package) -> Result<Calls, LoadError> {
+    if table.is_null() || !table.cast::<abi::Prefix>().is_aligned() {
+        return Err(LoadError::Incompatible("missing or unaligned table"));
+    }
+    // SAFETY: The query contract guarantees that at least the size is readable.
+    let size = unsafe { table.cast::<u32>().read() } as usize;
+    if size < size_of::<abi::Prefix>() {
+        return Err(LoadError::Incompatible("short table"));
+    }
+    // SAFETY: This read is within the advertised mandatory prefix.
+    let prefix = unsafe { table.cast::<abi::Prefix>().read() };
+    let header = prefix.header;
+    if header.major != abi::MAJOR || header.required_features & !abi::CONCURRENT != 0 {
+        return Err(LoadError::Incompatible(
+            "unsupported ABI or required feature",
+        ));
+    }
+    if header.plugin_id.len != package.id.len() as u64 || header.plugin_id.data.is_null()
+        // SAFETY: Plugin supplies the ID bytes as part of its static table.
+        || unsafe { span(header.plugin_id) } != package.id.as_bytes()
+    {
+        return Err(LoadError::Incompatible("plugin ID mismatch"));
+    }
+    let mut views = 0;
+    for view in &package.views {
+        views |= match view.as_str() {
+            "document.v1" => abi::DOCUMENT,
+            "surface.v1" => abi::SURFACE,
+            _ => 0,
+        };
+    }
+    views &= header.views;
+    if views == 0 {
+        return Err(LoadError::Incompatible("no shared view format"));
+    }
+    let prepare = prefix
+        .prepare
+        .ok_or(LoadError::Incompatible("missing prepare function"))?;
+    // SAFETY: Every optional read is bounded by the advertised size.
+    let (prefetch, open, step, close) = unsafe {
+        (
+            optional::<abi::Render>(table, size, offset_of!(abi::Table, prefetch)),
+            optional::<abi::Open>(table, size, offset_of!(abi::Table, open)),
+            optional::<abi::Step>(table, size, offset_of!(abi::Table, step)),
+            optional::<abi::Close>(table, size, offset_of!(abi::Table, close)),
+        )
+    };
+    let session = match (open, step, close) {
+        (None, None, None) => None,
+        (Some(open), Some(step), Some(close)) => Some((open, step, close)),
+        _ => return Err(LoadError::Incompatible("incomplete session functions")),
+    };
+    Ok(Calls {
+        prepare,
+        prefetch,
+        session,
+        views,
+        concurrent: (header.required_features | header.optional_features) & abi::CONCURRENT != 0,
+    })
+}
+
+unsafe fn optional<T: Copy>(table: *const abi::Header, size: usize, offset: usize) -> Option<T> {
+    (size >= offset + size_of::<Option<T>>())
+        .then(|| {
+            // SAFETY: The field is fully present at its ABI-defined aligned offset.
+            unsafe { table.cast::<u8>().add(offset).cast::<Option<T>>().read() }
+        })
+        .flatten()
+}
+
+fn status(code: u32) -> Result<(), PreviewError> {
+    match code {
+        abi::OK => Ok(()),
+        abi::SKIP => Err(PreviewError::Skip),
+        abi::UNSUPPORTED => Err(PreviewError::Unsupported),
+        abi::CANCELLED => Err(PreviewError::Cancelled),
+        abi::LIMIT => Err(PreviewError::Limit),
+        abi::ERROR => Err(PreviewError::Plugin),
+        _ => Err(PreviewError::InvalidOutput),
+    }
+}
+
+struct RawRequest<'a> {
+    request: &'a PreviewRequest<'a>,
+    path: Vec<u8>,
+    path_kind: u32,
+    budget: u64,
+    views: u64,
+}
+
+impl<'a> RawRequest<'a> {
+    fn new(request: &'a PreviewRequest<'a>, views: u64) -> Result<Self, PreviewError> {
+        if cancelled(request) {
+            return Err(PreviewError::Cancelled);
+        }
+        #[cfg(unix)]
+        let (path, path_kind) = (
+            request.path.as_os_str().as_encoded_bytes().to_vec(),
+            abi::UNIX_PATH,
+        );
+        #[cfg(windows)]
+        let (path, path_kind) = {
+            use std::os::windows::ffi::OsStrExt;
+            (
+                request
+                    .path
+                    .as_os_str()
+                    .encode_wide()
+                    .flat_map(u16::to_le_bytes)
+                    .collect(),
+                abi::WINDOWS_PATH,
+            )
+        };
+        Ok(Self {
+            request,
+            path,
+            path_kind,
+            budget: request.max_bytes.min(MAX_OUTPUT),
+            views,
+        })
+    }
+
+    fn record(&self) -> abi::Request {
+        abi::Request {
+            size: size_of::<abi::Request>() as u32,
+            path_kind: self.path_kind,
+            path: abi::Span::new(&self.path),
+            revision: self.request.revision,
+            width: self.request.width,
+            height: self.request.height,
+            scale_milli: self.request.scale_milli,
+            max_bytes: self.budget,
+            views: self.views,
+            context: ptr::from_ref(self.request).cast_mut().cast(),
+            is_cancelled: Some(check_cancelled),
+        }
+    }
+}
+
+fn cancelled(request: &PreviewRequest<'_>) -> bool {
+    guarded(|| (request.cancelled)()).unwrap_or(true)
+}
+
+fn guarded<T>(run: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(run))
+        .map_err(std::mem::forget)
+        .ok()
+}
+
+unsafe extern "C" fn check_cancelled(context: *mut c_void) -> u32 {
+    // SAFETY: The host created the context and keeps the request alive.
+    u32::from(cancelled(unsafe { &*context.cast::<PreviewRequest<'_>>() }))
+}
+
+struct Output {
+    remaining: u64,
+    views: u64,
+    dimensions: (u32, u32),
+    snapshot: Option<Snapshot>,
+    failure: Option<PreviewError>,
+}
+
+impl Output {
+    fn write(
+        &mut self,
+        cost: u64,
+        emit: impl FnOnce(&mut Option<Snapshot>) -> Result<(), PreviewError>,
+    ) -> u32 {
+        if self.failure.is_some() {
+            return abi::ERROR;
+        }
+        let result = if cost > self.remaining {
+            Err(PreviewError::Limit)
+        } else {
+            guarded(|| emit(&mut self.snapshot)).unwrap_or(Err(PreviewError::InvalidOutput))
+        };
+        match result {
+            Ok(()) => {
+                self.remaining -= cost;
+                abi::OK
+            }
+            Err(error) => {
+                let code = if error == PreviewError::Limit {
+                    abi::LIMIT
+                } else {
+                    abi::ERROR
+                };
+                self.failure = Some(error);
+                code
+            }
+        }
+    }
+}
+
+unsafe fn span<'a>(bytes: abi::Span) -> &'a [u8] {
+    if bytes.len == 0 {
+        return &[];
+    }
+    // SAFETY: Caller validated the bounds and the ABI requires live readable bytes.
+    unsafe { std::slice::from_raw_parts(bytes.data, bytes.len as usize) }
+}
+
+unsafe extern "C" fn block(context: *mut c_void, tag: u32, bytes: abi::Span) -> u32 {
+    // SAFETY: The host supplies this context for sequential callbacks during render.
+    let output = unsafe { &mut *context.cast::<Output>() };
+    let supported = output.views & abi::DOCUMENT != 0;
+    output.write(
+        bytes.len.saturating_add(size_of::<Block>() as u64),
+        |snapshot| {
+            let kind = match tag {
+                abi::PARAGRAPH => BlockKind::Paragraph,
+                abi::HEADING => BlockKind::Heading,
+                abi::CODE => BlockKind::Code,
+                abi::LIST_ITEM => BlockKind::ListItem,
+                _ => return Err(PreviewError::InvalidOutput),
+            };
+            if !supported || (bytes.len != 0 && bytes.data.is_null()) {
+                return Err(PreviewError::InvalidOutput);
+            }
+            let Snapshot::Document(blocks) =
+                snapshot.get_or_insert_with(|| Snapshot::Document(Vec::new()))
+            else {
+                return Err(PreviewError::InvalidOutput);
+            };
+            if blocks.len() == MAX_BLOCKS {
+                return Err(PreviewError::Limit);
+            }
+            // SAFETY: The byte span passed size and null checks.
+            let text = std::str::from_utf8(unsafe { span(bytes) })
+                .map_err(|_| PreviewError::InvalidOutput)?;
+            blocks.push(Block {
+                kind,
+                text: text.to_owned(),
+            });
+            Ok(())
+        },
+    )
+}
+
+unsafe extern "C" fn surface(
+    context: *mut c_void,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bytes: abi::Span,
+) -> u32 {
+    // SAFETY: The host supplies this context for sequential callbacks during render.
+    let output = unsafe { &mut *context.cast::<Output>() };
+    let supported = output.views & abi::SURFACE != 0;
+    let (max_width, max_height) = output.dimensions;
+    output.write(bytes.len, |snapshot| {
+        if !supported
+            || snapshot.is_some()
+            || width == 0
+            || height == 0
+            || width > max_width
+            || height > max_height
+            || width.checked_mul(4) != Some(stride)
+            || u64::from(stride) * u64::from(height) != bytes.len
+            || bytes.data.is_null()
+        {
+            return Err(PreviewError::InvalidOutput);
+        }
+        // SAFETY: Tight RGBA stride, expected size and budget have been checked.
+        *snapshot = Some(Snapshot::Surface {
+            width,
+            height,
+            stride,
+            rgba: unsafe { span(bytes) }.to_vec(),
+        });
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn prepare(_: *const abi::Request, _: *const abi::Sink) -> u32 {
+        abi::SKIP
+    }
+
+    #[test]
+    fn negotiates_short_prefixes_and_newer_minor_versions() {
+        let package = Package {
+            id: "test.viewer".into(),
+            version: "1".into(),
+            directory: PathBuf::new(),
+            library: PathBuf::new(),
+            extensions: vec!["md".into()],
+            views: vec!["document.v1".into()],
+            prefetch: Prefetch::Off,
+            fingerprint: String::new(),
+        };
+        let mut prefix = abi::Prefix {
+            header: abi::Header {
+                size: size_of::<abi::Prefix>() as u32,
+                major: abi::MAJOR,
+                minor: abi::MINOR + 1,
+                plugin_id: abi::Span::new(package.id.as_bytes()),
+                required_features: 0,
+                optional_features: 1 << 63,
+                views: abi::DOCUMENT,
+            },
+            prepare: Some(prepare),
+        };
+        // SAFETY: The advertised size fits the provided allocation.
+        let calls = unsafe { read_table((&raw const prefix).cast(), &package) }.unwrap();
+        assert!(calls.prefetch.is_none() && calls.session.is_none() && !calls.concurrent);
+        prefix.header.required_features = 1 << 63;
+        assert!(matches!(
+            unsafe { read_table((&raw const prefix).cast(), &package) },
+            Err(LoadError::Incompatible(_))
+        ));
+        prefix.header.required_features = 0;
+        prefix.header.size = size_of::<abi::Header>() as u32;
+        assert!(matches!(
+            unsafe { read_table((&raw const prefix).cast(), &package) },
+            Err(LoadError::Incompatible("short table"))
+        ));
+    }
+    #[test]
+    fn malformed_open_quarantines_all_handles() {
+        unsafe extern "C" fn null_handle(_: *const abi::Request, _: *mut *mut c_void) -> u32 {
+            abi::OK
+        }
+
+        unsafe extern "C" fn unknown_status(_: *const abi::Request, _: *mut *mut c_void) -> u32 {
+            99
+        }
+
+        unsafe extern "C" fn step(
+            _: *mut c_void,
+            _: *const abi::Request,
+            _: *const abi::Event,
+            _: *const abi::Sink,
+        ) -> u32 {
+            abi::OK
+        }
+
+        unsafe extern "C" fn close(_: *mut c_void) {}
+
+        let request = PreviewRequest {
+            path: Path::new("sample.md"),
+            revision: 0,
+            width: 1,
+            height: 1,
+            scale_milli: 1000,
+            max_bytes: 4096,
+            cancelled: &|| false,
+        };
+        for open in [null_handle as abi::Open, unknown_status as abi::Open] {
+            let calls = Calls {
+                prepare,
+                prefetch: Some(prepare),
+                session: Some((open, step, close)),
+                views: abi::DOCUMENT,
+                concurrent: true,
+            };
+            let first = NativeViewer {
+                calls,
+                gate: Arc::default(),
+                prefetch_enabled: true,
+            };
+            let second = NativeViewer {
+                calls,
+                gate: Arc::clone(&first.gate),
+                prefetch_enabled: true,
+            };
+            assert!(matches!(
+                first.open(&request),
+                Err(PreviewError::InvalidOutput)
+            ));
+            assert!(matches!(
+                second.open(&request),
+                Err(PreviewError::InvalidOutput)
+            ));
+            assert_eq!(second.prepare(&request), Err(PreviewError::InvalidOutput));
+            assert_eq!(second.prefetch(&request), Err(PreviewError::InvalidOutput));
+        }
+    }
+}

@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/deshcmd-desktop", "crates/deshcmd-engine", "crates/deshcmd-ui", "crates/deshcmd-viewer-host"]
+members = ["apps/deshcmd-desktop", "crates/deshcmd-engine", "crates/deshcmd-ui", "crates/deshcmd-viewer-host", "crates/deshcmd-viewer-abi", "crates/deshcmd-viewer-sdk"]
 resolver = "3"
 
 [workspace.package]
@@ -9,6 +9,8 @@ rust-version = "1.95"
 license = "MIT"
 
 [workspace.dependencies]
+deshcmd-viewer-abi = { path = "crates/deshcmd-viewer-abi" }
+deshcmd-viewer-sdk = { path = "crates/deshcmd-viewer-sdk" }
 deshcmd-engine = { path = "crates/deshcmd-engine" }
 deshcmd-viewer-host = { path = "crates/deshcmd-viewer-host" }
 deshcmd-ui = { path = "crates/deshcmd-ui" }

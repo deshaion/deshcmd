@@ -1,0 +1,134 @@
+//! Quick View v1 native ABI. See the C header for lifetime and threading rules.
+use std::ffi::c_void;
+
+pub const SYMBOL: &[u8] = b"deshcmd_viewer_v1\0";
+pub const MAJOR: u32 = 1;
+pub const MINOR: u32 = 0;
+
+pub type Status = u32;
+pub const OK: Status = 0;
+pub const SKIP: Status = 1;
+pub const UNSUPPORTED: Status = 2;
+pub const CANCELLED: Status = 3;
+pub const LIMIT: Status = 4;
+pub const ERROR: Status = 5;
+
+pub const DOCUMENT: u64 = 1;
+pub const SURFACE: u64 = 2;
+pub const CONCURRENT: u64 = 1;
+pub const UNIX_PATH: u32 = 1;
+pub const WINDOWS_PATH: u32 = 2;
+pub const PARAGRAPH: u32 = 1;
+pub const HEADING: u32 = 2;
+pub const CODE: u32 = 3;
+pub const LIST_ITEM: u32 = 4;
+pub const ACTION: u32 = 1;
+pub const RESIZE: u32 = 2;
+pub const TICK: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Span {
+    pub data: *const u8,
+    pub len: u64,
+}
+
+impl Span {
+    pub const fn new(bytes: &[u8]) -> Self {
+        Self {
+            data: bytes.as_ptr(),
+            len: bytes.len() as u64,
+        }
+    }
+}
+
+// SAFETY: The value is a read-only address. Dereferencing it still requires
+// the caller to establish lifetime, thread safety and accessible length.
+unsafe impl Sync for Span {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Request {
+    pub size: u32,
+    pub path_kind: u32,
+    pub path: Span,
+    pub revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub scale_milli: u32,
+    pub max_bytes: u64,
+    pub views: u64,
+    pub context: *mut c_void,
+    pub is_cancelled: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub size: u32,
+    pub kind: u32,
+    pub action: u64,
+    pub value: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Sink {
+    pub size: u32,
+    pub context: *mut c_void,
+    pub block: Option<unsafe extern "C" fn(*mut c_void, u32, Span) -> Status>,
+    pub surface: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32, Span) -> Status>,
+}
+
+pub type Render = unsafe extern "C" fn(*const Request, *const Sink) -> Status;
+pub type Open = unsafe extern "C" fn(*const Request, *mut *mut c_void) -> Status;
+pub type Step =
+    unsafe extern "C" fn(*mut c_void, *const Request, *const Event, *const Sink) -> Status;
+pub type Close = unsafe extern "C" fn(*mut c_void);
+pub type Query = unsafe extern "C" fn() -> *const Header;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub size: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub plugin_id: Span,
+    pub required_features: u64,
+    pub optional_features: u64,
+    pub views: u64,
+}
+
+/// Mandatory v1 prefix. The optional function pointers follow it in Table.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Prefix {
+    pub header: Header,
+    pub prepare: Option<Render>,
+}
+
+#[repr(C)]
+pub struct Table {
+    pub prefix: Prefix,
+    pub prefetch: Option<Render>,
+    pub open: Option<Open>,
+    pub step: Option<Step>,
+    pub close: Option<Close>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{offset_of, size_of};
+
+    #[test]
+    fn required_and_optional_fields_have_stable_prefixes() {
+        assert_eq!(offset_of!(Header, size), 0);
+        assert_eq!(offset_of!(Prefix, header), 0);
+        assert_eq!(offset_of!(Table, prefix), 0);
+        assert_eq!(offset_of!(Table, prefetch), size_of::<Prefix>());
+        assert_eq!(offset_of!(Request, size), 0);
+        assert_eq!(offset_of!(Event, size), 0);
+        assert_eq!(offset_of!(Sink, size), 0);
+    }
+}

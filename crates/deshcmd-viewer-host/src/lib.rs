@@ -291,3 +291,6 @@ fn read_package(dir: &Path) -> io::Result<Package> {
 
 #[cfg(test)]
 mod tests;
+
+mod dependencies;
+pub mod native;
