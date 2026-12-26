@@ -497,6 +497,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let home = dirs::home_dir().unwrap_or_else(|| cwd.clone());
     let fresh = args.peek().is_some();
     let requested = requested_directories(&cwd, args);
+    let plugin_roots =
+        deshcmd_viewer_host::plugin_roots(&std::env::current_exe().unwrap_or_default(), &cwd);
     let initial = [cwd.clone(), cwd];
     let viewport = egui::ViewportBuilder::default()
         .with_title("deshcmd")
@@ -527,6 +529,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 initial,
                 fresh,
             );
+            app.start_plugin_scan(&context.egui_ctx, plugin_roots);
             app.open_initial_directories(&context.egui_ctx, requested);
             #[cfg(feature = "standalone-updater")]
             if let Some(error) = update_status {

@@ -178,6 +178,7 @@ pub struct App {
     dialog: Option<Dialog>,
     find_files: find_files::FindFiles,
     preferences: Option<settings::Preferences>,
+    plugins: settings::plugins::Plugins,
     open_with: open_with::Menu,
     places: std::sync::Arc<Vec<Place>>,
     read_places: fn() -> Vec<Place>,
@@ -202,6 +203,11 @@ impl App {
         initial: [PathBuf; 2],
         fresh: bool,
     ) -> Self {
+        let mut plugins = settings::plugins::Plugins::default();
+        plugins.preferences = context
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "quick_view_plugins"))
+            .unwrap_or_default();
         let ui_font = context
             .storage
             .and_then(|storage| eframe::get_value(storage, "ui_font"))
@@ -276,6 +282,7 @@ impl App {
             dialog: None,
             find_files: find_files::FindFiles::new(context.storage),
             preferences: None,
+            plugins,
             places_cache: probes::ReadCache::new(&context.egui_ctx, 1, Duration::from_secs(10), 1),
             trash_launch: None,
             spaces: probes::ReadCache::new(&context.egui_ctx, 2, Duration::from_secs(10), 32),
@@ -292,6 +299,10 @@ impl App {
             update: None,
             update_check: None,
         }
+    }
+
+    pub fn start_plugin_scan(&mut self, ctx: &egui::Context, roots: Vec<PathBuf>) {
+        self.plugins.start(ctx, roots);
     }
 
     pub fn open_initial_directories(
@@ -1987,6 +1998,8 @@ fn verification_status(progress: &engine::Progress, state: JobState) -> Option<S
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.engine.poll();
+        self.plugins
+            .poll(self.preferences.as_mut().map(|draft| &mut draft.plugins));
         if let Some(side) = self.engine.take_revealed_preview() {
             self.interface.quick = Some(side);
         }
@@ -2108,6 +2121,7 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "quick_view_plugins", &self.plugins.preferences);
         eframe::set_value(storage, "workspace", &self.engine.snapshot());
         eframe::set_value(storage, "find_templates", &self.find_files.templates);
         eframe::set_value(

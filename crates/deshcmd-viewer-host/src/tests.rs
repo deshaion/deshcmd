@@ -92,3 +92,64 @@ fn rejects_symlinks_to_external_files() {
     assert!(catalog.packages.is_empty());
     assert_eq!(catalog.errors.len(), 1);
 }
+
+#[test]
+fn fingerprints_cover_manifest_binary_and_dependent_files() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let dir = package(&root, "viewer", |_| {});
+    let dependency = dir.join("dependency");
+    fs::write(&dependency, "first").unwrap();
+    let read = || {
+        Catalog::scan(std::slice::from_ref(&root))
+            .packages
+            .remove(0)
+    };
+    let initial = read();
+    assert_eq!(initial.fingerprint, read().fingerprint);
+    fs::write(&dependency, "other").unwrap();
+    let updated = read();
+    assert_ne!(initial.fingerprint, updated.fingerprint);
+    assert_eq!(initial.location_key(), updated.location_key());
+    fs::write(&updated.library, "replacement").unwrap();
+    let updated_binary = read();
+    assert_ne!(updated.fingerprint, updated_binary.fingerprint);
+    let manifest = dir.join("plugin.json");
+    let mut bytes = fs::read(&manifest).unwrap();
+    bytes.push(b' ');
+    fs::write(manifest, bytes).unwrap();
+    assert_ne!(updated_binary.fingerprint, read().fingerprint);
+}
+
+#[test]
+fn oversized_package_does_not_hide_valid_neighbor() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    package(root, "valid", |_| {});
+    let oversized = package(root, "oversized", |_| {});
+    fs::File::create(oversized.join("auxiliary"))
+        .unwrap()
+        .set_len(MAX_PACKAGE_BYTES + 1)
+        .unwrap();
+
+    let catalog = Catalog::scan(&[root.to_owned()]);
+    assert_eq!(catalog.packages.len(), 1);
+    assert_eq!(catalog.packages[0].id, "valid");
+    assert_eq!(catalog.errors.len(), 1);
+    assert!(catalog.errors[0].1.contains("package exceeds"));
+}
+
+#[test]
+fn fingerprint_rejects_replaced_manifest_after_parse() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let dir = package(root, "viewer", |_| {});
+    let original = fs::read(dir.join("plugin.json")).unwrap();
+    assert!(fingerprint(&dir, &original).is_ok());
+
+    package(root, "viewer", |manifest| {
+        manifest["version"] = json!("2.0")
+    });
+    let error = fingerprint(&dir, &original).unwrap_err();
+    assert_eq!(error.to_string(), "manifest changed during scan");
+}

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 deshcmd-engine.workspace = true
+deshcmd-viewer-host.workspace = true
 eframe.workspace = true
 egui_extras.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

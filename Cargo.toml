@@ -10,6 +10,7 @@ license = "MIT"
 
 [workspace.dependencies]
 deshcmd-engine = { path = "crates/deshcmd-engine" }
+deshcmd-viewer-host = { path = "crates/deshcmd-viewer-host" }
 deshcmd-ui = { path = "crates/deshcmd-ui" }
 eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "persistence", "wayland", "wgpu", "x11"] }
 egui_extras = { version = "0.37", default-features = false }

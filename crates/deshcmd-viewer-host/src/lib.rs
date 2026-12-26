@@ -9,14 +9,17 @@ use std::{
 
 pub const TARGET: &str = env!("VIEWER_TARGET");
 const MAX_MANIFEST: u64 = 64 * 1024;
+const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Capture once at launch. Reuse these paths for rescans regardless of pane navigation.
 pub fn plugin_roots(executable: &Path, launch_dir: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    if let Some(parent) = executable.parent() {
+    if let Some(parent) = executable.parent().filter(|p| p.is_absolute()) {
         roots.push(parent.join("plugins"));
     }
-    roots.push(launch_dir.join("plugins"));
+    if launch_dir.is_absolute() {
+        roots.push(launch_dir.join("plugins"));
+    }
     #[cfg(target_os = "linux")]
     let user = env::home_dir().map(|p| p.join(".local/share/deshcmd/plugins"));
     #[cfg(target_os = "macos")]
@@ -60,6 +63,16 @@ pub struct Package {
     pub extensions: Vec<String>,
     pub views: Vec<String>,
     pub prefetch: Prefetch,
+    pub fingerprint: String,
+}
+
+impl Package {
+    /// Stable local preference key, including paths that cannot be encoded as UTF-8.
+    pub fn location_key(&self) -> String {
+        blake3::hash(self.directory.as_os_str().as_encoded_bytes())
+            .to_hex()
+            .to_string()
+    }
 }
 
 #[derive(Default, Debug)]
@@ -169,6 +182,48 @@ fn package_file(dir: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
+fn fingerprint(dir: &Path, manifest: &[u8]) -> io::Result<String> {
+    let mut remaining = MAX_PACKAGE_BYTES;
+    let mut manifest_verified = false;
+    let mut package = blake3::Hasher::new();
+    for entry in walkdir::WalkDir::new(dir).min_depth(1).sort_by_file_name() {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            return Err(invalid("package contents must use regular files"));
+        }
+        let relative = entry.path().strip_prefix(dir).map_err(io::Error::other)?;
+        let name = relative.as_os_str().as_encoded_bytes();
+        let path = package_file(dir, relative)?;
+        let mut contents = blake3::Hasher::new();
+        let file = fs::File::open(path)?;
+        if file.metadata()?.len() > remaining {
+            return Err(invalid("package exceeds 128 MiB"));
+        }
+        let read = io::copy(&mut file.take(remaining + 1), &mut contents)?;
+        if read > remaining {
+            return Err(invalid("package exceeds 128 MiB"));
+        }
+        remaining -= read;
+        let digest = contents.finalize();
+        if relative == Path::new("plugin.json") {
+            if digest != blake3::hash(manifest) {
+                return Err(invalid("manifest changed during scan"));
+            }
+            manifest_verified = true;
+        }
+        package.update(&(name.len() as u64).to_le_bytes());
+        package.update(name);
+        package.update(digest.as_bytes());
+    }
+    if !manifest_verified {
+        return Err(invalid("manifest disappeared during scan"));
+    }
+    Ok(package.finalize().to_hex().to_string())
+}
+
 fn read_package(dir: &Path) -> io::Result<Package> {
     let path = package_file(dir, Path::new("plugin.json"))?;
     let mut bytes = Vec::new();
@@ -230,6 +285,7 @@ fn read_package(dir: &Path) -> io::Result<Package> {
         extensions: m.extensions,
         views: m.views,
         prefetch: m.prefetch,
+        fingerprint: fingerprint(dir, &bytes)?,
     })
 }
 

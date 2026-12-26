@@ -855,6 +855,7 @@ dependencies = [
  "block2 0.6.2",
  "deshcmd-engine",
  "deshcmd-ui",
+ "deshcmd-viewer-host",
  "dirs",
  "eframe",
  "flate2",
@@ -923,6 +924,7 @@ version = "0.2.3"
 dependencies = [
  "chrono",
  "deshcmd-engine",
+ "deshcmd-viewer-host",
  "eframe",
  "egui_extras",
  "fastrand",
@@ -935,9 +937,11 @@ dependencies = [
 name = "deshcmd-viewer-host"
 version = "0.2.3"
 dependencies = [
+ "blake3",
  "serde",
  "serde_json",
  "tempfile",
+ "walkdir",
 ]
 
 [[package]]
