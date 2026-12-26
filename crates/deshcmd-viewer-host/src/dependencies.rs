@@ -136,32 +136,52 @@ fn validate_pe(image: &pe::PE<'_>) -> Result<(), LoadError> {
         return Err(policy_error("PE viewer declares delayed imports"));
     }
     for name in &image.libraries {
-        let lower = name.to_ascii_lowercase();
-        let api_set = !lower.contains(['/', '\\', ':'])
-            && lower.starts_with("api-ms-win-")
-            && lower.ends_with(".dll");
-        require_platform_import(
-            name,
-            api_set
-                || matches!(
-                    lower.as_str(),
-                    "kernel32.dll"
-                        | "kernelbase.dll"
-                        | "ntdll.dll"
-                        | "advapi32.dll"
-                        | "bcrypt.dll"
-                        | "userenv.dll"
-                        | "ws2_32.dll"
-                        | "msvcrt.dll"
-                        | "ucrtbase.dll"
-                        | "vcruntime140.dll"
-                        | "vcruntime140_1.dll"
-                        | "ole32.dll"
-                        | "shell32.dll"
-                        | "user32.dll"
-                        | "dbghelp.dll"
-                ),
-        )?;
+        require_platform_import(name, is_windows_platform_import(name))?;
     }
     Ok(())
+}
+
+fn is_windows_platform_import(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let api_set = !lower.contains(['/', '\\', ':'])
+        && lower.starts_with("api-ms-win-")
+        && lower.ends_with(".dll");
+    api_set
+        || matches!(
+            lower.as_str(),
+            "kernel32.dll"
+                | "kernelbase.dll"
+                | "ntdll.dll"
+                | "advapi32.dll"
+                | "bcrypt.dll"
+                | "bcryptprimitives.dll" // Rust std imports ProcessPrng.
+                | "userenv.dll"
+                | "ws2_32.dll"
+                | "msvcrt.dll"
+                | "ucrtbase.dll"
+                | "vcruntime140.dll"
+                | "vcruntime140_1.dll"
+                | "ole32.dll"
+                | "shell32.dll"
+                | "user32.dll"
+                | "dbghelp.dll"
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_windows_process_prng_system_dll() {
+        for name in ["bcryptprimitives.dll", "BCryptPrimitives.DLL"] {
+            require_platform_import(name, is_windows_platform_import(name)).unwrap();
+        }
+        for name in [
+            r"private\bcryptprimitives.dll",
+            "bcryptprimitives-extra.dll",
+        ] {
+            assert!(require_platform_import(name, is_windows_platform_import(name)).is_err());
+        }
+    }
 }
