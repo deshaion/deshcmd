@@ -70,11 +70,12 @@ impl Interaction {
     }
 
     pub(super) fn attach(self, content: Snapshot) -> Result<Snapshot, PreviewError> {
-        if self.in_menu()
+        if matches!(content, Snapshot::Video(ref poster) if !poster.has_audio && self.controls.iter().any(|control| control.kind == abi::GAIN))
+            || self.in_menu()
             || (!matches!(content, Snapshot::Surface { .. })
                 && (self.zoom_milli != 1000
                     || self.flags & (abi::ON_POINTER | abi::ON_SCROLL) != 0))
-            || (!matches!(content, Snapshot::Audio(_))
+            || (!matches!(content, Snapshot::Audio(_) | Snapshot::Video(_))
                 && self
                     .controls
                     .iter()

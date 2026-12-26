@@ -700,7 +700,9 @@ impl Previews {
                 .map_or(CachedPreview::None, CachedPreview::Interactive),
             Payload::Plugin(Snapshot::Audio(info)) => CachedPreview::Audio(info),
             // PCM is accepted only by an active session, never by prepare or prefetch.
-            Payload::Plugin(Snapshot::Pcm { .. }) => CachedPreview::None,
+            Payload::Plugin(
+                Snapshot::Pcm { .. } | Snapshot::Video(_) | Snapshot::TimedVideo(_),
+            ) => CachedPreview::None,
             Payload::Plugin(Snapshot::Surface {
                 width,
                 height,
@@ -766,6 +768,10 @@ fn snapshot_bytes(snapshot: &Snapshot) -> usize {
         Snapshot::Surface { rgba, page, .. } => {
             rgba.capacity() + page.map_or(0, |_| size_of::<deshcmd_viewer_host::native::PageInfo>())
         }
+        Snapshot::Video(video) => {
+            size_of::<deshcmd_viewer_host::native::VideoPoster>() + video.image.rgba.capacity()
+        }
+        Snapshot::TimedVideo(frame) => frame.as_ref().map_or(0, |frame| frame.rgba.capacity()),
         Snapshot::Audio(info) => size_of::<AudioInfo>() + info.title.capacity(),
         Snapshot::Pcm { frames, .. } => frames.capacity() * size_of::<[f32; 2]>(),
         Snapshot::Document(blocks) => {

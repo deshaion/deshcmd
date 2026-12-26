@@ -7,7 +7,7 @@ extern "C" {
 #endif
 
 #define DV_ABI_MAJOR 1u
-#define DV_ABI_MINOR 5u
+#define DV_ABI_MINOR 6u
 #define DV_DOCUMENT_BLOCK_BYTES UINT64_C(32)
 #define DV_DOCUMENT UINT64_C(1)
 #define DV_SURFACE UINT64_C(2)
@@ -16,6 +16,10 @@ extern "C" {
 #define DV_SHOW_PAGE UINT64_C(1)
 #define DV_AUDIO UINT64_C(8)
 #define DV_SEEK_AUDIO UINT64_C(2)
+#define DV_VIDEO UINT64_C(32)
+#define DV_VIDEO_RATE 48000u
+#define DV_VIDEO_SEEK 9u
+#define DV_VIDEO_NEXT 10u
 #define DV_INTERACTION UINT64_C(16)
 #define DV_CONTROL_BYTES UINT64_C(64)
 #define DV_MAX_CONTROLS 64u
@@ -184,6 +188,26 @@ typedef struct {
                          dv_span label, uint32_t enabled, int64_t value,
                          int64_t min, int64_t max, uint32_t shortcut);
 } dv_sink_with_interaction;
+
+/*
+ * v1.6 video.v1. A poster is a static tightly packed sRGB RGBA8 snapshot
+ * with positive duration and has_audio set to 0 or 1. The duration and all
+ * timestamps use 48 kHz ticks from media start. The poster costs 16 bytes
+ * plus the pixels. Video uses the interaction.v1 media controls.
+ * DV_VIDEO_SEEK gives an absolute position in event.value. Emit the frame
+ * at that position. DV_VIDEO_NEXT emits the next strictly later frame.
+ * Pixel dimensions obey the request bounds and stay fixed for one seek.
+ * A zero-size, empty frame with timestamp 0 marks end of stream. A timed
+ * frame costs 8 bytes plus the pixels. PCM runs in a separate session with
+ * the audio.v1 events, stereo at 48 kHz, time-aligned to the video.
+ */
+typedef struct {
+    dv_sink_with_interaction prefix;
+    dv_status (*video_poster)(void *context, uint64_t duration, uint32_t has_audio,
+                              uint32_t width, uint32_t height, dv_span rgba);
+    dv_status (*video_frame)(void *context, uint64_t timestamp, uint32_t width,
+                             uint32_t height, dv_span rgba);
+} dv_sink_with_video;
 
 typedef struct {
     uint32_t size, major, minor;

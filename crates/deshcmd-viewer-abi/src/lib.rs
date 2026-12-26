@@ -3,7 +3,7 @@ use std::ffi::c_void;
 
 pub const SYMBOL: &[u8] = b"deshcmd_viewer_v1\0";
 pub const MAJOR: u32 = 1;
-pub const MINOR: u32 = 5;
+pub const MINOR: u32 = 6;
 pub const DOCUMENT_BLOCK_BYTES: u64 = 32;
 
 pub type Status = u32;
@@ -18,6 +18,11 @@ pub const DOCUMENT: u64 = 1;
 pub const SURFACE: u64 = 2;
 pub const PAGED_SURFACE: u64 = 4;
 pub const AUDIO: u64 = 8;
+pub const VIDEO: u64 = 32;
+/// Video timestamps and duration use the same 48 kHz units as companion PCM.
+pub const VIDEO_RATE: u32 = 48000;
+pub const VIDEO_SEEK: u32 = 9;
+pub const VIDEO_NEXT: u32 = 10;
 pub const INTERACTION: u64 = 16;
 pub const CONTROL_BYTES: u64 = 64;
 pub const MAX_CONTROLS: u32 = 64;
@@ -198,6 +203,16 @@ pub struct SinkWithInteraction {
     pub control: Option<Control>,
 }
 
+pub type VideoPoster = unsafe extern "C" fn(*mut c_void, u64, u32, u32, u32, Span) -> Status;
+pub type VideoFrame = unsafe extern "C" fn(*mut c_void, u64, u32, u32, Span) -> Status;
+
+#[repr(C)]
+pub struct SinkWithVideo {
+    pub prefix: SinkWithInteraction,
+    pub video_poster: Option<VideoPoster>,
+    pub video_frame: Option<VideoFrame>,
+}
+
 pub type Render = unsafe extern "C" fn(*const Request, *const Sink) -> Status;
 pub type Open = unsafe extern "C" fn(*const Request, *mut *mut c_void) -> Status;
 pub type Step =
@@ -272,6 +287,11 @@ mod tests {
         assert_eq!(
             offset_of!(SinkWithInteraction, interaction),
             size_of::<SinkWithAudio>()
+        );
+        assert_eq!(offset_of!(SinkWithVideo, prefix), 0);
+        assert_eq!(
+            offset_of!(SinkWithVideo, video_poster),
+            size_of::<SinkWithInteraction>()
         );
         assert_eq!(size_of::<TextRun>(), 12);
     }

@@ -18,6 +18,7 @@ const CAPACITY: usize = MAX_PCM_FRAMES as usize * 4;
 pub(super) struct Playback {
     queue: Mutex<Queue>,
     pub position: AtomicU64,
+    audible: AtomicU64,
     device_failed: AtomicBool,
 }
 
@@ -36,8 +37,19 @@ impl Playback {
                 last_playback: None,
             }),
             position: AtomicU64::new(start),
+            audible: AtomicU64::new(start),
             device_failed: AtomicBool::new(false),
         }
+    }
+
+    pub fn audible_position(&self, rate: u32) -> u64 {
+        let queue = self.queue.lock().unwrap_or_else(|err| err.into_inner());
+        let submitted = self.position.load(Relaxed);
+        let pending = queue.last_playback.map_or(0, |time| {
+            (time.saturating_duration_since(Instant::now()).as_secs_f64() * f64::from(rate)) as u64
+        });
+        let estimate = submitted.saturating_sub(pending);
+        self.audible.fetch_max(estimate, Relaxed).max(estimate)
     }
 
     pub fn needs_pcm(&self) -> bool {
@@ -256,6 +268,21 @@ mod tests {
         output.fill(&mut data, 2, &mut rate, Duration::ZERO);
         assert_eq!(data, [0.; 4]);
         assert_eq!(playback.position.load(Relaxed), 121);
+    }
+
+    #[test]
+    fn video_clock_tracks_audible_samples_and_freezes_on_underrun() {
+        let playback = Playback::new(48000);
+        playback.position.store(52800, Relaxed);
+        playback.queue.lock().unwrap().last_playback =
+            Some(Instant::now() + Duration::from_secs(1));
+        assert_eq!(playback.audible_position(48000), 48000);
+        playback.queue.lock().unwrap().last_playback = Some(Instant::now());
+        assert_eq!(playback.audible_position(48000), 52800);
+        assert_eq!(playback.audible_position(48000), 52800);
+        playback.queue.lock().unwrap().last_playback =
+            Some(Instant::now() + Duration::from_secs(1));
+        assert_eq!(playback.audible_position(48000), 52800);
     }
 
     #[test]

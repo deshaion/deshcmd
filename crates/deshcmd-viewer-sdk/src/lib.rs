@@ -200,6 +200,8 @@ pub struct Output<'a> {
     pcm: Option<abi::Pcm>,
     interaction: Option<abi::Interaction>,
     control: Option<abi::Control>,
+    video_poster: Option<abi::VideoPoster>,
+    video_frame: Option<abi::VideoFrame>,
 }
 
 #[repr(u32)]
@@ -254,6 +256,19 @@ impl Output<'_> {
             } else {
                 (None, None)
             };
+        let (video_poster, video_frame) = if prefix.size as usize >= size_of::<abi::SinkWithVideo>()
+        {
+            let tail = ptr.cast::<abi::SinkWithVideo>();
+            // SAFETY: The host advertises both video callbacks in this tail.
+            unsafe {
+                (
+                    (&raw const (*tail).video_poster).read(),
+                    (&raw const (*tail).video_frame).read(),
+                )
+            }
+        } else {
+            (None, None)
+        };
         Ok(Self {
             prefix,
             styled,
@@ -262,6 +277,8 @@ impl Output<'_> {
             pcm,
             interaction,
             control,
+            video_poster,
+            video_frame,
         })
     }
 
@@ -288,6 +305,50 @@ impl Output<'_> {
                 control.min,
                 control.max,
                 control.shortcut,
+            )
+        })
+    }
+
+    /// Emit a video poster. Duration is in 48 kHz ticks.
+    pub fn video_poster(
+        &mut self,
+        duration: u64,
+        has_audio: bool,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<()> {
+        let send = self.video_poster.ok_or(Failure::Unsupported)?;
+        // SAFETY: Pixels are borrowed for this synchronous call.
+        Failure::from_status(unsafe {
+            send(
+                self.prefix.context,
+                duration,
+                u32::from(has_audio),
+                width,
+                height,
+                abi::Span::new(rgba),
+            )
+        })
+    }
+
+    /// Emit a timed video frame. A zero-size, empty frame marks end of stream.
+    pub fn video_frame(
+        &mut self,
+        timestamp: u64,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<()> {
+        let send = self.video_frame.ok_or(Failure::Unsupported)?;
+        // SAFETY: Pixels are borrowed for this synchronous call.
+        Failure::from_status(unsafe {
+            send(
+                self.prefix.context,
+                timestamp,
+                width,
+                height,
+                abi::Span::new(rgba),
             )
         })
     }

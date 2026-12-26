@@ -1,5 +1,5 @@
 //! Plugin-defined toolbars and worker-owned interactive snapshots.
-use super::{Audio, Key, plugins};
+use super::{Audio, Key, audio::Clip, plugins};
 use deshcmd_engine::read_pool::ReadPool;
 use deshcmd_viewer_host::native::{
     AudioInfo, Block, Control, Interaction, Snapshot, ViewerEvent, ViewerSession, abi,
@@ -19,7 +19,7 @@ pub(crate) struct Frame {
 enum Content {
     Document(Vec<Block>),
     Image(TextureHandle, Vec2),
-    Audio(AudioInfo, Vec<abi::ControlValue>),
+    Media(AudioInfo, Option<Clip>, Vec<abi::ControlValue>),
 }
 
 impl Frame {
@@ -53,17 +53,29 @@ impl Frame {
                 );
                 Content::Image(texture, vec2(width as f32, height as f32))
             }
-            Snapshot::Audio(info) => {
-                let values = interaction
-                    .controls
-                    .iter()
-                    .filter(|item| matches!(item.kind, abi::SLIDER | abi::TOGGLE))
-                    .map(|item| abi::ControlValue {
-                        action: item.action,
-                        value: item.value,
-                    })
-                    .collect();
-                Content::Audio(info, values)
+            Snapshot::Audio(info) => Content::Media(info, None, settings(&interaction)),
+            Snapshot::Video(video) => {
+                let size = [video.image.width, video.image.height];
+                let poster = ctx.load_texture(
+                    crate::path_label(&key.path),
+                    egui::ColorImage::from_rgba_unmultiplied(
+                        size.map(|value| value as usize),
+                        &video.image.rgba,
+                    ),
+                    egui::TextureOptions::LINEAR,
+                );
+                let info = AudioInfo {
+                    rate: abi::VIDEO_RATE,
+                    frames: video.duration,
+                    title: String::new(),
+                };
+                let clip = Clip {
+                    poster,
+                    size,
+                    duration: video.duration,
+                    has_audio: video.has_audio,
+                };
+                Content::Media(info, Some(clip), settings(&interaction))
             }
             _ => return None,
         };
@@ -72,6 +84,18 @@ impl Frame {
             content,
         }))
     }
+}
+
+fn settings(interaction: &Interaction) -> Vec<abi::ControlValue> {
+    interaction
+        .controls
+        .iter()
+        .filter(|item| matches!(item.kind, abi::SLIDER | abi::TOGGLE))
+        .map(|item| abi::ControlValue {
+            action: item.action,
+            value: item.value,
+        })
+        .collect()
 }
 
 type Worker = ReadPool<(), Result<Snapshot, String>, Option<(u64, ViewerSession)>>;
@@ -303,10 +327,17 @@ impl Interactive {
         toolbar.widgets.clear();
         let mut action = None;
         ui.push_id(id, |ui| {
-            if let Content::Audio(info, values) = &frame.content {
-                audio.show_with(ui, key, provider, info, values, |ui, service| {
-                    action = toolbar.show(ui, &frame.interaction.controls, service);
-                });
+            if let Content::Media(info, clip, values) = &frame.content {
+                audio.show_with(
+                    ui,
+                    key,
+                    provider,
+                    (info, clip.as_ref()),
+                    values,
+                    |ui, service| {
+                        action = toolbar.show(ui, &frame.interaction.controls, service);
+                    },
+                );
             } else {
                 audio.clear(ui.ctx());
                 action = toolbar.show(ui, &frame.interaction.controls, &mut |_, _, _| {});
@@ -368,7 +399,7 @@ impl Interactive {
                     });
                 active.scroll = Some(scroll.id);
             }
-            Content::Audio(..) => {}
+            Content::Media(..) => {}
         }
         if !active.pending {
             if let Some(at) = active.tick {

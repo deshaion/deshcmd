@@ -1,6 +1,7 @@
 //! Worker-side loading and validation for explicitly approved native viewers.
 use crate::{Package, Prefetch, read_package};
 mod interaction;
+mod video;
 pub use deshcmd_viewer_abi as abi;
 pub use deshcmd_viewer_abi::{
     EMPHASIS, INLINE_CODE, MAX_PCM_FRAMES, SEEK_AUDIO, SHOW_PAGE, STRIKETHROUGH, STRONG, TextRun,
@@ -19,6 +20,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+pub use video::{VideoFrame, VideoPoster};
 
 const MAX_DOCUMENT_BYTES: u64 = 512 * 1024;
 const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
@@ -77,6 +79,8 @@ pub struct AudioInfo {
 
 #[derive(Debug, PartialEq)]
 pub enum Snapshot {
+    Video(VideoPoster),
+    TimedVideo(Option<VideoFrame>),
     Interactive {
         interaction: Interaction,
         content: Box<Snapshot>,
@@ -233,7 +237,7 @@ impl NativeViewer {
     }
 
     pub fn prepare(&self, request: &PreviewRequest<'_>) -> Result<Snapshot, PreviewError> {
-        self.render(request, Some(1), None, |raw, sink| {
+        self.render(request, Some(1), None, false, |raw, sink| {
             // SAFETY: Both ABI records and callbacks stay live through this call.
             unsafe { (self.calls.prepare)(raw, sink) }
         })
@@ -243,7 +247,7 @@ impl NativeViewer {
         let Some(prefetch) = self.calls.prefetch.filter(|_| self.prefetch_enabled) else {
             return Err(PreviewError::Skip);
         };
-        self.render(request, Some(1), None, |raw, sink| {
+        self.render(request, Some(1), None, false, |raw, sink| {
             // SAFETY: Both ABI records and callbacks stay live through this call.
             unsafe { prefetch(raw, sink) }
         })
@@ -297,6 +301,7 @@ impl NativeViewer {
         request: &PreviewRequest<'_>,
         expected_page: Option<u32>,
         pcm_settings: Option<&[abi::ControlValue]>,
+        video_only: bool,
         call: impl FnOnce(*const abi::Request, *const abi::Sink) -> u32,
     ) -> Result<Snapshot, PreviewError> {
         let _lock = self.lock()?;
@@ -307,6 +312,8 @@ impl NativeViewer {
             document_remaining: raw.document_budget(),
             views: if pcm_only {
                 abi::AUDIO
+            } else if video_only {
+                abi::VIDEO
             } else {
                 self.calls.views
             },
@@ -317,25 +324,29 @@ impl NativeViewer {
             snapshot: None,
             failure: None,
         };
-        let sink = abi::SinkWithInteraction {
-            prefix: abi::SinkWithAudio {
-                prefix: abi::SinkWithPages {
-                    prefix: abi::SinkWithStyles {
-                        prefix: abi::Sink {
-                            size: size_of::<abi::SinkWithInteraction>() as u32,
-                            context: ptr::from_mut(&mut output).cast(),
-                            block: Some(block),
-                            surface: Some(surface),
+        let sink = abi::SinkWithVideo {
+            prefix: abi::SinkWithInteraction {
+                prefix: abi::SinkWithAudio {
+                    prefix: abi::SinkWithPages {
+                        prefix: abi::SinkWithStyles {
+                            prefix: abi::Sink {
+                                size: size_of::<abi::SinkWithVideo>() as u32,
+                                context: ptr::from_mut(&mut output).cast(),
+                                block: Some(block),
+                                surface: Some(surface),
+                            },
+                            styled_block: Some(styled_block),
                         },
-                        styled_block: Some(styled_block),
+                        paged_surface: Some(paged_surface),
                     },
-                    paged_surface: Some(paged_surface),
+                    audio_info: Some(audio_info),
+                    pcm: Some(pcm),
                 },
-                audio_info: Some(audio_info),
-                pcm: Some(pcm),
+                interaction: Some(interaction::interaction),
+                control: Some(interaction::control),
             },
-            interaction: Some(interaction::interaction),
-            control: Some(interaction::control),
+            video_poster: Some(video::poster),
+            video_frame: Some(video::frame),
         };
         let code = {
             let mut prefix = raw.record();
@@ -358,6 +369,9 @@ impl NativeViewer {
                 let content = output.snapshot.ok_or(PreviewError::InvalidOutput)?;
                 match output.interaction {
                     Some(ui) => ui.attach(content),
+                    None if matches!(content, Snapshot::Video(_)) => {
+                        Err(PreviewError::InvalidOutput)
+                    }
                     None => Ok(content),
                 }
             }),
@@ -382,6 +396,8 @@ pub enum ViewerEvent {
     Pointer { kind: u32, x: u32, y: u32 },
     Scroll(i64),
     UiTick,
+    VideoSeek(u64),
+    VideoNext,
     Action { id: u64, value: i64 },
     Resize,
     Tick,
@@ -418,6 +434,12 @@ impl ViewerSession {
             }
             ViewerEvent::Pointer { .. } => return Err(PreviewError::Unsupported),
             ViewerEvent::Scroll(delta) => (abi::SCROLL, 0, delta),
+            ViewerEvent::VideoSeek(ticks) => (
+                abi::VIDEO_SEEK,
+                0,
+                i64::try_from(ticks).map_err(|_| PreviewError::Limit)?,
+            ),
+            ViewerEvent::VideoNext => (abi::VIDEO_NEXT, 0, 0),
             ViewerEvent::UiTick => (abi::UI_TICK, 0, 0),
             ViewerEvent::Resize => (abi::RESIZE, 0, 0),
             ViewerEvent::Tick => (abi::TICK, 0, 0),
@@ -430,12 +452,17 @@ impl ViewerSession {
         };
         let expected_page = (kind == abi::ACTION && action == abi::SHOW_PAGE)
             .then(|| u32::try_from(value).unwrap_or(0));
-        let pcm_only = self.viewer.calls.views & abi::AUDIO != 0
+        let pcm_only = self.viewer.calls.views & (abi::AUDIO | abi::VIDEO) != 0
             && (kind == abi::TICK || kind == abi::ACTION && action == abi::SEEK_AUDIO);
+        let video_only = matches!(kind, abi::VIDEO_SEEK | abi::VIDEO_NEXT);
+        if video_only && self.viewer.calls.views & abi::VIDEO == 0 {
+            return Err(PreviewError::Unsupported);
+        }
         self.viewer.render(
             request,
             expected_page,
             pcm_only.then_some(controls),
+            video_only,
             |raw, sink| {
                 // SAFETY: The records are live and this caller exclusively owns the handle.
                 unsafe { (self.step)(self.handle.as_ptr(), raw, &event, sink) }
@@ -521,11 +548,15 @@ unsafe fn read_table(table: *const abi::Header, package: &Package) -> Result<Cal
             "surface.v1" => abi::SURFACE,
             "paged-surface.v1" => abi::PAGED_SURFACE,
             "audio.v1" if header.minor >= 4 => abi::AUDIO,
+            "video.v1" if header.minor >= 6 => abi::VIDEO,
             "interaction.v1" if header.minor >= 5 => abi::INTERACTION,
             _ => 0,
         };
     }
     views &= header.views;
+    if views & abi::INTERACTION == 0 {
+        views &= !abi::VIDEO;
+    }
     if views & !abi::INTERACTION == 0 {
         return Err(LoadError::Incompatible("no shared view format"));
     }
@@ -546,7 +577,9 @@ unsafe fn read_table(table: *const abi::Header, package: &Package) -> Result<Cal
         (Some(open), Some(step), Some(close)) => Some((open, step, close)),
         _ => return Err(LoadError::Incompatible("incomplete session functions")),
     };
-    if views & (abi::PAGED_SURFACE | abi::AUDIO | abi::INTERACTION) != 0 && session.is_none() {
+    if views & (abi::PAGED_SURFACE | abi::AUDIO | abi::INTERACTION | abi::VIDEO) != 0
+        && session.is_none()
+    {
         return Err(LoadError::Incompatible(
             "interactive view requires session functions",
         ));

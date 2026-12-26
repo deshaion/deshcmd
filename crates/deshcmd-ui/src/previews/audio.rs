@@ -1,4 +1,6 @@
 mod output;
+mod video;
+pub(super) use video::Clip;
 
 use super::{Key, plugins};
 use deshcmd_engine::read_pool::{Cancellation, ReadPool};
@@ -24,6 +26,7 @@ pub(super) struct Audio {
     generation: u64,
     active: Option<Active>,
     volume: Arc<AtomicU32>,
+    video: video::Video,
 }
 
 impl Default for Audio {
@@ -33,6 +36,7 @@ impl Default for Audio {
             generation: 0,
             active: None,
             volume: Arc::new(AtomicU32::new(1f32.to_bits())),
+            video: video::Video::default(),
         }
     }
 }
@@ -55,6 +59,7 @@ impl Audio {
     }
 
     pub fn clear(&mut self, ctx: &egui::Context) {
+        self.video.clear();
         let Some(active) = self.active.take() else {
             return;
         };
@@ -100,7 +105,7 @@ impl Audio {
         provider: &Arc<plugins::Provider>,
         info: &AudioInfo,
     ) {
-        self.show_with(ui, key, provider, info, &[], |ui, service| {
+        self.show_with(ui, key, provider, (info, None), &[], |ui, service| {
             ui.horizontal_wrapped(|ui| {
                 service(ui, abi::TRANSPORT, "Play");
                 service(ui, abi::CLOCK, "");
@@ -115,13 +120,17 @@ impl Audio {
         ui: &mut egui::Ui,
         key: &Key,
         provider: &Arc<plugins::Provider>,
-        info: &AudioInfo,
+        (info, clip): (&AudioInfo, Option<&Clip>),
         settings: &[abi::ControlValue],
         toolbar: impl FnOnce(&mut egui::Ui, &mut dyn FnMut(&mut egui::Ui, u32, &str)),
     ) {
         let active = self.active.get_or_insert_with(Active::default);
         if let Some(playback) = &active.playback {
-            active.position = playback.position.load(Relaxed);
+            active.position = if clip.is_some() {
+                playback.audible_position(info.rate)
+            } else {
+                playback.position.load(Relaxed)
+            };
             if let Some(((), result)) = self.worker.as_ref().and_then(|worker| worker.drain().pop())
             {
                 active.playback = None;
@@ -132,8 +141,41 @@ impl Audio {
             }
         }
 
-        let playing = active.playback.is_some();
+        if let Some(clip) = clip {
+            if self.video.running()
+                && let Some(position) = self.video.position()
+            {
+                active.position = position;
+            }
+            let video_error = self.video.update(ui.ctx()).err();
+            if self.video.running()
+                && (video_error.is_some()
+                    || active.notice.is_some()
+                    || active.position >= clip.duration)
+            {
+                self.video.pause();
+                if let Some(worker) = &self.worker {
+                    worker.retain(|_| false);
+                }
+                active.playback = None;
+                active.ended = active.position >= clip.duration;
+            }
+            if let Some(error) = video_error {
+                self.video.pause();
+                active.notice = Some(error);
+            }
+        }
+        let playing = if clip.is_some() {
+            self.video.running()
+        } else {
+            active.playback.is_some()
+        };
         let mut start = None;
+        let mut preview_seek = None;
+        let mut paused = false;
+        if playing {
+            ui.ctx().request_repaint_after(UI_INTERVAL);
+        }
         ui.push_id(("quick-view-audio", self.generation), |ui| {
             if !info.title.is_empty() {
                 ui.label(&info.title);
@@ -154,6 +196,8 @@ impl Audio {
                                 worker.retain(|_| false);
                             }
                             active.playback = None;
+                            self.video.pause();
+                            paused = true;
                         } else {
                             start = Some(
                                 if active.ended || position == info.frames && info.frames != 0 {
@@ -191,8 +235,10 @@ impl Audio {
                     } else if active.scrubbing.take().is_some() || seek.changed() {
                         active.position = frame;
                         active.ended = false;
-                        if active.playback.is_some() {
+                        if playing && !paused {
                             start = Some(frame);
+                        } else if clip.is_some() {
+                            preview_seek = Some(frame);
                         }
                         ui.ctx().request_repaint();
                     }
@@ -218,18 +264,50 @@ impl Audio {
         });
         if active.settings != settings {
             active.settings = settings.to_vec();
-            if active.playback.is_some() {
+            if playing && !paused {
                 start.get_or_insert(active.position);
             }
+        }
+        if let (Some(clip), Some(at)) = (clip, preview_seek) {
+            self.video.submit(
+                ui.ctx(),
+                video::Request {
+                    key,
+                    provider,
+                    clip,
+                    at: at.min(clip.duration - 1),
+                    playing: false,
+                    audio: None,
+                },
+            );
+        }
+        if let Some(clip) = clip {
+            self.video.show(ui, clip);
         }
         if let Some(frame) = start {
             let settings = active.settings.clone();
             active.started = true;
-            let playback = Arc::new(output::Playback::new(frame));
+            let playback = clip
+                .is_none_or(|clip| clip.has_audio)
+                .then(|| Arc::new(output::Playback::new(frame)));
             active.position = frame;
-            active.playback = Some(playback.clone());
+            active.playback = playback.clone();
             active.notice = None;
             active.ended = false;
+            if let Some(clip) = clip {
+                self.video.submit(
+                    ui.ctx(),
+                    video::Request {
+                        key,
+                        provider,
+                        clip,
+                        at: frame,
+                        playing: true,
+                        audio: playback.clone(),
+                    },
+                );
+            }
+            let Some(playback) = playback else { return };
             let worker = self.worker.get_or_insert_with(|| {
                 let ctx = ui.ctx().clone();
                 Worker::with_worker_state(1, 1, Arc::new(move || ctx.request_repaint()), || None)
@@ -241,6 +319,7 @@ impl Audio {
                 info.rate,
                 self.volume.clone(),
             );
+            let streaming_video = clip.is_some();
             worker.submit_with_state((), move |session, cancel| {
                 if session
                     .as_ref()
@@ -274,7 +353,7 @@ impl Audio {
                     || output::start(&playback, rate, &volume, cancel),
                     rate,
                 );
-                if !cancel.cancelled() {
+                if streaming_video || !cancel.cancelled() {
                     *session = None;
                 }
                 result
@@ -359,6 +438,151 @@ mod tests {
             comment: String::new(),
             attributes: String::new(),
         }
+    }
+
+    #[test]
+    #[ignore = "requires a standalone media release build and FFmpeg"]
+    fn video_quick_view_stays_idle_until_play_and_stops_on_navigation() {
+        use crate::{
+            App, Command, Side,
+            tests::{TestDesktop, settle},
+        };
+        use eframe::App as _;
+        use std::{fs, path::Path, process::Command as Process};
+
+        let temp = tempfile::tempdir().unwrap();
+        let files = temp.path().join("files");
+        let plugins_dir = temp.path().join("plugins/dev.deshhub.deshcmd.media");
+        fs::create_dir(&files).unwrap();
+        fs::create_dir_all(&plugins_dir).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../viewer-plugins/media");
+        let filename = format!(
+            "{}deshcmd_media{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        fs::copy(
+            source.join("target/release").join(&filename),
+            plugins_dir.join(filename),
+        )
+        .unwrap();
+        fs::copy(source.join("plugin.json"), plugins_dir.join("plugin.json")).unwrap();
+        let file = files.join("test.mp4");
+        assert!(
+            Process::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-nostdin",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=size=160x90:rate=25:duration=3",
+                    "-c:v",
+                    "mpeg4",
+                    "-threads",
+                    "1",
+                ])
+                .arg(&file)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let note = files.join("note.txt");
+        fs::write(&note, "Text after video").unwrap();
+        let catalog = deshcmd_viewer_host::Catalog::scan(&[temp.path().join("plugins")]);
+        let registry = catalog.registry(|_| true);
+        // SAFETY: The opt-in test loads the locally built media plugin.
+        let provider =
+            unsafe { plugins::Provider::native(registry.resolve(&file, None).unwrap().clone()) };
+        let ctx = egui::Context::default();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = App::new(
+            &creation,
+            Box::new(TestDesktop::default()),
+            files.clone(),
+            [files.clone(), files],
+            true,
+        );
+        settle(&mut app);
+        app.previews
+            .set_providers(HashMap::from([("mp4".into(), Arc::new(provider))]));
+        let select = |app: &mut App, path| {
+            app.engine.dispatch(Command::Select(
+                Side::Left,
+                path,
+                deshcmd_engine::Select::Focus,
+            ));
+        };
+        select(&mut app, file.clone());
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App, key: Option<egui::Key>| {
+            let mut drawn = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 800.),
+                    )),
+                    events: key
+                        .map(|key| egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                },
+                |ui| app.ui(ui, &mut frame),
+            );
+            drawn.textures_delta.clear();
+        };
+        draw(&mut app, Some(egui::Key::F3));
+        let deadline = Instant::now() + TIMEOUT;
+        while app.previews.audio.active.is_none() {
+            draw(&mut app, None);
+            assert!(
+                Instant::now() < deadline,
+                "{:?}",
+                app.previews.focus_notice()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.previews.audio.video.running());
+        assert!(!app.previews.audio.video.has_image());
+        assert!(app.previews.audio.worker.is_none());
+        let play = app.previews.audio.active.as_ref().unwrap().controls[0].unwrap();
+        ctx.memory_mut(|memory| memory.request_focus(play));
+        draw(&mut app, Some(egui::Key::Space));
+        let deadline = Instant::now() + TIMEOUT;
+        while !app.previews.audio.video.has_image() {
+            draw(&mut app, None);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(app.previews.audio.video.running());
+        assert!(app.previews.audio.worker.is_none());
+        let deadline = Instant::now() + TIMEOUT;
+        while app.previews.audio.video.position().unwrap() < 24000 {
+            draw(&mut app, None);
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (dropped, bytes) = app.previews.audio.video.measurements().unwrap();
+        println!(
+            "Silent 160×90 Quick View over 0.5 s: {dropped} dropped frames, {bytes} peak queued RGBA bytes"
+        );
+        assert!((160 * 90 * 4..=160 * 90 * 4 * 3).contains(&bytes));
+        select(&mut app, note);
+        draw(&mut app, None);
+        assert!(!app.previews.audio.video.running());
+        assert!(!app.previews.audio.video.has_image());
+        select(&mut app, file);
+        draw(&mut app, None);
+        assert!(!app.previews.audio.video.running());
+        assert!(!app.previews.audio.video.has_image());
     }
 
     #[test]
