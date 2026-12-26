@@ -247,11 +247,12 @@ fn read_package(dir: &Path) -> io::Result<Package> {
     {
         return Err(invalid("invalid package ID, directory name or version"));
     }
-    if !m
-        .views
-        .iter()
-        .any(|v| matches!(v.as_str(), "document.v1" | "surface.v1"))
-    {
+    if !m.views.iter().any(|v| {
+        matches!(
+            v.as_str(),
+            "document.v1" | "surface.v1" | "paged-surface.v1"
+        )
+    }) {
         return Err(invalid("no supported view format"));
     }
     if m.extensions.is_empty()

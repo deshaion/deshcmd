@@ -114,7 +114,11 @@ impl<'a> Request<'a> {
 
 pub use abi::TextRun;
 
-pub struct Output<'a>(&'a abi::Sink, Option<abi::StyledBlock>);
+pub struct Output<'a>(
+    &'a abi::Sink,
+    Option<abi::StyledBlock>,
+    Option<abi::PagedSurface>,
+);
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,7 +141,13 @@ impl Output<'_> {
         } else {
             None
         };
-        Ok(Self(prefix, styled))
+        let paged = if prefix.size as usize >= size_of::<abi::SinkWithPages>() {
+            // SAFETY: The advertised size includes the optional callback.
+            unsafe { (&raw const (*ptr.cast::<abi::SinkWithPages>()).paged_surface).read() }
+        } else {
+            None
+        };
+        Ok(Self(prefix, styled, paged))
     }
 
     pub fn block(&mut self, kind: Block, text: &str) -> Result<()> {
@@ -172,6 +182,31 @@ impl Output<'_> {
         // SAFETY: The callback and context are valid for this call. Text is borrowed.
         Failure::from_status(unsafe {
             send(self.0.context, kind as u32, abi::Span::new(text.as_bytes()))
+        })
+    }
+
+    /// Emit tightly packed sRGB RGBA8 and the one-based page number and count.
+    pub fn page_rgba(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        page: u32,
+        page_count: u32,
+    ) -> Result<()> {
+        let send = self.2.ok_or(Failure::Unsupported)?;
+        let stride = width.checked_mul(4).ok_or(Failure::Limit)?;
+        // SAFETY: The callback and context are valid for this call. Pixels are borrowed.
+        Failure::from_status(unsafe {
+            send(
+                self.0.context,
+                width,
+                height,
+                stride,
+                abi::Span::new(rgba),
+                page,
+                page_count,
+            )
         })
     }
 

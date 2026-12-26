@@ -1,7 +1,7 @@
 //! Worker-side loading and validation for explicitly approved native viewers.
 use crate::{Package, Prefetch, read_package};
 use deshcmd_viewer_abi as abi;
-pub use deshcmd_viewer_abi::{EMPHASIS, INLINE_CODE, STRIKETHROUGH, STRONG, TextRun};
+pub use deshcmd_viewer_abi::{EMPHASIS, INLINE_CODE, SHOW_PAGE, STRIKETHROUGH, STRONG, TextRun};
 use libloading::Library;
 use std::{
     collections::HashMap,
@@ -58,6 +58,12 @@ pub struct Block {
     pub runs: Vec<TextRun>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageInfo {
+    pub number: u32,
+    pub count: u32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Snapshot {
     Document(Vec<Block>),
@@ -66,6 +72,7 @@ pub enum Snapshot {
         height: u32,
         stride: u32,
         rgba: Vec<u8>,
+        page: Option<PageInfo>,
     },
 }
 
@@ -106,6 +113,7 @@ struct Gate {
 // have started background work. Updates to a loaded path require restarting.
 static RESIDENT: OnceLock<Mutex<HashMap<PathBuf, Resident>>> = OnceLock::new();
 
+#[derive(Clone)]
 pub struct NativeViewer {
     calls: Calls,
     gate: Arc<Gate>,
@@ -205,7 +213,7 @@ impl NativeViewer {
     }
 
     pub fn prepare(&self, request: &PreviewRequest<'_>) -> Result<Snapshot, PreviewError> {
-        self.render(request, |raw, sink| {
+        self.render(request, Some(1), |raw, sink| {
             // SAFETY: Both ABI records and callbacks stay live through this call.
             unsafe { (self.calls.prepare)(raw, sink) }
         })
@@ -215,13 +223,13 @@ impl NativeViewer {
         let Some(prefetch) = self.calls.prefetch.filter(|_| self.prefetch_enabled) else {
             return Err(PreviewError::Skip);
         };
-        self.render(request, |raw, sink| {
+        self.render(request, Some(1), |raw, sink| {
             // SAFETY: Both ABI records and callbacks stay live through this call.
             unsafe { prefetch(raw, sink) }
         })
     }
 
-    pub fn open(&self, request: &PreviewRequest<'_>) -> Result<ViewerSession<'_>, PreviewError> {
+    pub fn open(&self, request: &PreviewRequest<'_>) -> Result<ViewerSession, PreviewError> {
         let (open, step, close) = self.calls.session.ok_or(PreviewError::Unsupported)?;
         let _lock = self.lock()?;
         let raw = RawRequest::new(request, self.calls.views)?;
@@ -239,7 +247,7 @@ impl NativeViewer {
             }
         };
         let session = ViewerSession {
-            viewer: self,
+            viewer: self.clone(),
             handle,
             step,
             close,
@@ -267,6 +275,7 @@ impl NativeViewer {
     fn render(
         &self,
         request: &PreviewRequest<'_>,
+        expected_page: Option<u32>,
         call: impl FnOnce(*const abi::Request, *const abi::Sink) -> u32,
     ) -> Result<Snapshot, PreviewError> {
         let _lock = self.lock()?;
@@ -276,17 +285,21 @@ impl NativeViewer {
             document_remaining: raw.document_budget(),
             views: self.calls.views,
             dimensions: (request.width, request.height),
+            expected_page,
             snapshot: None,
             failure: None,
         };
-        let sink = abi::SinkWithStyles {
-            prefix: abi::Sink {
-                size: size_of::<abi::SinkWithStyles>() as u32,
-                context: ptr::from_mut(&mut output).cast(),
-                block: Some(block),
-                surface: Some(surface),
+        let sink = abi::SinkWithPages {
+            prefix: abi::SinkWithStyles {
+                prefix: abi::Sink {
+                    size: size_of::<abi::SinkWithPages>() as u32,
+                    context: ptr::from_mut(&mut output).cast(),
+                    block: Some(block),
+                    surface: Some(surface),
+                },
+                styled_block: Some(styled_block),
             },
-            styled_block: Some(styled_block),
+            paged_surface: Some(paged_surface),
         };
         let code = {
             let record = raw.record();
@@ -306,8 +319,8 @@ impl NativeViewer {
 }
 
 /// Keep a session on the worker that opened it. Each step is exclusive.
-pub struct ViewerSession<'a> {
-    viewer: &'a NativeViewer,
+pub struct ViewerSession {
+    viewer: NativeViewer,
     handle: NonNull<c_void>,
     step: abi::Step,
     close: abi::Close,
@@ -319,7 +332,7 @@ pub enum ViewerEvent {
     Tick,
 }
 
-impl ViewerSession<'_> {
+impl ViewerSession {
     pub fn step(
         &mut self,
         request: &PreviewRequest<'_>,
@@ -336,14 +349,16 @@ impl ViewerSession<'_> {
             action,
             value,
         };
-        self.viewer.render(request, |raw, sink| {
+        let expected_page = (kind == abi::ACTION && action == abi::SHOW_PAGE)
+            .then(|| u32::try_from(value).unwrap_or(0));
+        self.viewer.render(request, expected_page, |raw, sink| {
             // SAFETY: The records are live and this caller exclusively owns the handle.
             unsafe { (self.step)(self.handle.as_ptr(), raw, &event, sink) }
         })
     }
 }
 
-impl Drop for ViewerSession<'_> {
+impl Drop for ViewerSession {
     fn drop(&mut self) {
         let _serial = (!self.viewer.calls.concurrent).then(|| {
             self.viewer
@@ -418,6 +433,7 @@ unsafe fn read_table(table: *const abi::Header, package: &Package) -> Result<Cal
         views |= match view.as_str() {
             "document.v1" => abi::DOCUMENT,
             "surface.v1" => abi::SURFACE,
+            "paged-surface.v1" => abi::PAGED_SURFACE,
             _ => 0,
         };
     }
@@ -442,6 +458,9 @@ unsafe fn read_table(table: *const abi::Header, package: &Package) -> Result<Cal
         (Some(open), Some(step), Some(close)) => Some((open, step, close)),
         _ => return Err(LoadError::Incompatible("incomplete session functions")),
     };
+    if views & abi::PAGED_SURFACE != 0 && session.is_none() {
+        return Err(LoadError::Incompatible("paged surfaces require sessions"));
+    }
     Ok(Calls {
         prepare,
         prefetch,
@@ -561,6 +580,7 @@ struct Output {
     document_remaining: u64,
     views: u64,
     dimensions: (u32, u32),
+    expected_page: Option<u32>,
     snapshot: Option<Snapshot>,
     failure: Option<PreviewError>,
 }
@@ -704,12 +724,60 @@ unsafe extern "C" fn surface(
     stride: u32,
     bytes: abi::Span,
 ) -> u32 {
+    // SAFETY: Context and span come from this synchronous ABI call.
+    unsafe { write_surface(context, width, height, stride, bytes, None) }
+}
+
+unsafe extern "C" fn paged_surface(
+    context: *mut c_void,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bytes: abi::Span,
+    number: u32,
+    count: u32,
+) -> u32 {
+    // SAFETY: Context and span come from this synchronous ABI call.
+    unsafe {
+        write_surface(
+            context,
+            width,
+            height,
+            stride,
+            bytes,
+            Some(PageInfo { number, count }),
+        )
+    }
+}
+
+unsafe fn write_surface(
+    context: *mut c_void,
+    width: u32,
+    height: u32,
+    stride: u32,
+    bytes: abi::Span,
+    page: Option<PageInfo>,
+) -> u32 {
     // SAFETY: The host supplies this context for sequential callbacks during render.
     let output = unsafe { &mut *context.cast::<Output>() };
-    let supported = output.views & abi::SURFACE != 0;
     let (max_width, max_height) = output.dimensions;
-    output.write(bytes.len, false, |snapshot| {
+    let view = if page.is_some() {
+        abi::PAGED_SURFACE
+    } else {
+        abi::SURFACE
+    };
+    let supported = output.views & view != 0;
+    let expected_page = output.expected_page;
+    let budget = bytes
+        .len
+        .saturating_add(page.map_or(0, |_| abi::PAGE_METADATA_BYTES));
+    output.write(budget, false, |snapshot| {
         if !supported
+            || page.is_some_and(|page| {
+                page.number == 0
+                    || page.number > page.count
+                    || expected_page.is_some_and(|number| page.number != number)
+            })
             || snapshot.is_some()
             || width == 0
             || height == 0
@@ -727,6 +795,7 @@ unsafe extern "C" fn surface(
             height,
             stride,
             rgba: unsafe { span(bytes) }.to_vec(),
+            page,
         });
         Ok(())
     })
@@ -762,6 +831,7 @@ mod tests {
                 document_remaining: budget,
                 views: abi::DOCUMENT,
                 dimensions: (1, 1),
+                expected_page: None,
                 snapshot: None,
                 failure: None,
             };
@@ -802,6 +872,55 @@ mod tests {
                 Some(PreviewError::InvalidOutput)
             );
         }
+    }
+
+    #[test]
+    fn validates_page_numbers_and_charges_page_metadata() {
+        let emit = |number, count, budget| {
+            let mut output = Output {
+                remaining: budget,
+                document_remaining: budget,
+                views: abi::PAGED_SURFACE,
+                dimensions: (1, 1),
+                expected_page: Some(2),
+                snapshot: None,
+                failure: None,
+            };
+            // SAFETY: Both the context and pixel span are live for this call.
+            unsafe {
+                paged_surface(
+                    ptr::from_mut(&mut output).cast(),
+                    1,
+                    1,
+                    4,
+                    abi::Span::new(&[255; 4]),
+                    number,
+                    count,
+                )
+            };
+            (output.failure, output.snapshot)
+        };
+        let cost = 4 + abi::PAGE_METADATA_BYTES;
+        assert_eq!(emit(2, 2, cost - 1), (Some(PreviewError::Limit), None));
+        for (number, count) in [(0, 2), (2, 1), (1, 2)] {
+            assert_eq!(
+                emit(number, count, cost),
+                (Some(PreviewError::InvalidOutput), None)
+            );
+        }
+        assert!(matches!(
+            emit(2, 2, cost),
+            (
+                None,
+                Some(Snapshot::Surface {
+                    page: Some(PageInfo {
+                        number: 2,
+                        count: 2
+                    }),
+                    ..
+                })
+            )
+        ));
     }
 
     #[test]

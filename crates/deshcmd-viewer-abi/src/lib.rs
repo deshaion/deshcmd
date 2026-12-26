@@ -3,7 +3,7 @@ use std::ffi::c_void;
 
 pub const SYMBOL: &[u8] = b"deshcmd_viewer_v1\0";
 pub const MAJOR: u32 = 1;
-pub const MINOR: u32 = 2;
+pub const MINOR: u32 = 3;
 pub const DOCUMENT_BLOCK_BYTES: u64 = 32;
 
 pub type Status = u32;
@@ -16,6 +16,10 @@ pub const ERROR: Status = 5;
 
 pub const DOCUMENT: u64 = 1;
 pub const SURFACE: u64 = 2;
+pub const PAGED_SURFACE: u64 = 4;
+pub const PAGE_METADATA_BYTES: u64 = 8;
+/// Absolute, one-based page number for a paged surface.
+pub const SHOW_PAGE: u64 = 1;
 pub const CONCURRENT: u64 = 1;
 pub const UNIX_PATH: u32 = 1;
 pub const WINDOWS_PATH: u32 = 2;
@@ -112,6 +116,15 @@ pub struct SinkWithStyles {
     pub styled_block: Option<StyledBlock>,
 }
 
+pub type PagedSurface = unsafe extern "C" fn(*mut c_void, u32, u32, u32, Span, u32, u32) -> Status;
+
+/// Optional v1.3 tail for paged-surface.v1.
+#[repr(C)]
+pub struct SinkWithPages {
+    pub prefix: SinkWithStyles,
+    pub paged_surface: Option<PagedSurface>,
+}
+
 pub type Render = unsafe extern "C" fn(*const Request, *const Sink) -> Status;
 pub type Open = unsafe extern "C" fn(*const Request, *mut *mut c_void) -> Status;
 pub type Step =
@@ -166,6 +179,11 @@ mod tests {
         assert_eq!(offset_of!(Sink, size), 0);
         assert_eq!(offset_of!(SinkWithStyles, prefix), 0);
         assert_eq!(offset_of!(SinkWithStyles, styled_block), size_of::<Sink>());
+        assert_eq!(offset_of!(SinkWithPages, prefix), 0);
+        assert_eq!(
+            offset_of!(SinkWithPages, paged_surface),
+            size_of::<SinkWithStyles>()
+        );
         assert_eq!(size_of::<TextRun>(), 12);
     }
 }

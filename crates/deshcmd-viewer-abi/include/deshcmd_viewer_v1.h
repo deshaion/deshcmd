@@ -7,10 +7,13 @@ extern "C" {
 #endif
 
 #define DV_ABI_MAJOR 1u
-#define DV_ABI_MINOR 2u
+#define DV_ABI_MINOR 3u
 #define DV_DOCUMENT_BLOCK_BYTES UINT64_C(32)
 #define DV_DOCUMENT UINT64_C(1)
 #define DV_SURFACE UINT64_C(2)
+#define DV_PAGED_SURFACE UINT64_C(4)
+#define DV_PAGE_METADATA_BYTES UINT64_C(8)
+#define DV_SHOW_PAGE UINT64_C(1)
 /* Independent requests, including requests for different sessions, may overlap. */
 #define DV_CONCURRENT UINT64_C(1)
 
@@ -73,6 +76,19 @@ typedef struct {
     dv_status (*styled_block)(void *context, uint32_t kind, dv_span utf8,
                               const dv_text_run *runs, uint32_t run_count);
 } dv_sink_with_styles;
+
+/*
+ * Check size before reading the v1.3 tail. A paged surface costs the RGBA byte
+ * length plus DV_PAGE_METADATA_BYTES. The first snapshot is page 1.
+ * DV_ACTION / DV_SHOW_PAGE supplies the absolute one-based page in value.
+ * Render that page fitted within request.width and request.height (pixels).
+ */
+typedef struct {
+    dv_sink_with_styles prefix;
+    dv_status (*paged_surface)(void *context, uint32_t width, uint32_t height,
+                                uint32_t stride, dv_span rgba, uint32_t page,
+                                uint32_t page_count);
+} dv_sink_with_pages;
 
 typedef struct {
     uint32_t size, major, minor;

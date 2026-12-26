@@ -141,6 +141,7 @@ fn opens_independently_built_cdylib_and_validates_calls() {
             height: 1,
             stride: 4,
             rgba: vec![10, 20, 30, 255],
+            page: None,
         })
     );
     request.revision = 4;

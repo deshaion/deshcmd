@@ -1326,6 +1326,11 @@ impl App {
         }
         let side = self.engine.settings.active;
         let editing = self.text_field_focused(ctx);
+        let page_button_focused =
+            self.interface.quick.is_some() && self.previews.page_button_focused(ctx);
+        if self.interface.quick.is_some() && !editing {
+            self.previews.page_keyboard(ctx);
+        }
         let pressed = |mods, key| ctx.input_mut(|input| input.consume_key(mods, key));
         let just = |key| pressed(egui::Modifiers::NONE, key);
         let command = |key| pressed(egui::Modifiers::COMMAND, key);
@@ -1334,23 +1339,7 @@ impl App {
         // egui records directional widget navigation before the app consumes keys.
         let stop_widget_navigation =
             || ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-        let exact = |modifiers, key| {
-            ctx.input_mut(|input| {
-                let before = input.events.len();
-                input.events.retain(|event| {
-                    !matches!(
-                        event,
-                        egui::Event::Key {
-                            key: event_key,
-                            modifiers: event_modifiers,
-                            pressed: true,
-                            ..
-                        } if *event_key == key && event_modifiers.matches_exact(modifiers)
-                    )
-                });
-                before != input.events.len()
-            })
-        };
+        let exact = |modifiers, key| consume_exact_key(ctx, modifiers, key);
         if just(Key::F1) {
             self.interface.show_help = true;
             return;
@@ -1562,7 +1551,7 @@ impl App {
                 actions.push(Action::Command(Command::Step(side, step, extend)));
             }
         }
-        if (just(Key::Space) || just(Key::Insert))
+        if ((!page_button_focused && just(Key::Space)) || just(Key::Insert))
             && let Some(entry) = self.engine.tab(side).current()
         {
             actions.push(Action::Command(Command::Select(
@@ -1571,17 +1560,19 @@ impl App {
                 engine::Select::Toggle,
             )));
         }
-        if exact(egui::Modifiers::SHIFT, Key::Enter) {
-            if let Some(entry) = self.engine.tab(side).current()
-                && !entry.is_dir()
-                && entry.archive.is_none()
+        if !page_button_focused {
+            if exact(egui::Modifiers::SHIFT, Key::Enter) {
+                if let Some(entry) = self.engine.tab(side).current()
+                    && !entry.is_dir()
+                    && entry.archive.is_none()
+                {
+                    actions.push(Action::OpenWithShortcut(side, entry.path.clone()));
+                }
+            } else if just(Key::Enter)
+                && let Some(entry) = self.engine.tab(side).current().cloned()
             {
-                actions.push(Action::OpenWithShortcut(side, entry.path.clone()));
+                actions.push(Action::Open(side, entry, false));
             }
-        } else if just(Key::Enter)
-            && let Some(entry) = self.engine.tab(side).current().cloned()
-        {
-            actions.push(Action::Open(side, entry, false));
         }
         if exact(egui::Modifiers::NONE, Key::ArrowRight) {
             stop_widget_navigation();
@@ -1918,6 +1909,24 @@ impl App {
         #[cfg(not(target_os = "macos"))]
         window::resize_edges(ui, root);
     }
+}
+
+fn consume_exact_key(ctx: &egui::Context, modifiers: egui::Modifiers, key: Key) -> bool {
+    ctx.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key {
+                    key: event_key,
+                    modifiers: event_modifiers,
+                    pressed: true,
+                    ..
+                } if *event_key == key && event_modifiers.matches_exact(modifiers)
+            )
+        });
+        before != input.events.len()
+    })
 }
 
 fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {

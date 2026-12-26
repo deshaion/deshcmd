@@ -416,6 +416,7 @@ fn plugin_warms_with_quick_view_closed_and_promotes_without_a_foreground_call() 
     previews.set_providers(HashMap::from([(
         "qvdemo".into(),
         Arc::new(Provider {
+            native: None,
             identity: None,
             nearby: Box::new(|| true),
             decode: Box::new(move |_, speculative, _| {
@@ -444,6 +445,7 @@ fn plugin_warms_with_quick_view_closed_and_promotes_without_a_foreground_call() 
         (
             "unrelated".into(),
             Arc::new(Provider {
+                native: None,
                 identity: None,
                 nearby: Box::new(|| false),
                 decode: Box::new(|_, _, _| Ok(document("unrelated"))),
@@ -474,6 +476,7 @@ fn declined_prediction_retries_on_focus_then_falls_back_to_builtin() {
     previews.set_providers(HashMap::from([(
         "qvdemo".into(),
         Arc::new(Provider {
+            native: None,
             identity: None,
             nearby: Box::new(|| true),
             decode: Box::new(move |_, speculative, _| {
@@ -513,6 +516,7 @@ fn foreground_only_plugin_does_not_predict_and_old_work_is_cancelled_on_replacem
     previews.set_providers(HashMap::from([(
         "qvdemo".into(),
         Arc::new(Provider {
+            native: None,
             identity: None,
             nearby: Box::new(|| false),
             decode: Box::new(move |_, speculative, cancel| {
@@ -531,6 +535,7 @@ fn foreground_only_plugin_does_not_predict_and_old_work_is_cancelled_on_replacem
     previews.set_providers(HashMap::from([(
         "qvdemo".into(),
         Arc::new(Provider {
+            native: None,
             identity: None,
             nearby: Box::new(|| false),
             decode: Box::new(|_, _, _| Ok(document("new provider"))),
@@ -544,4 +549,55 @@ fn foreground_only_plugin_does_not_predict_and_old_work_is_cancelled_on_replacem
         previews.update_quick(Some(&file), &[], true, &[]);
         matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks)) if blocks[0].text == "new provider")
     });
+}
+
+#[test]
+fn promotes_a_prefetched_first_page_without_opening_a_session() {
+    let (mut previews, builtin) = gated_previews();
+    let (send, calls) = mpsc::channel();
+    let mut a = plugin_entry();
+    a.extension = "pdf".into();
+    a.path = "a.pdf".into();
+    let mut b = a.clone();
+    b.path = "b.pdf".into();
+    previews.set_providers(HashMap::from([(
+        "pdf".into(),
+        Arc::new(Provider {
+            native: None,
+            identity: None,
+            nearby: Box::new(|| true),
+            decode: Box::new(move |key, speculative, _| {
+                send.send((key.path.clone(), speculative)).unwrap();
+                Ok(Snapshot::Surface {
+                    width: 1,
+                    height: 1,
+                    stride: 4,
+                    rgba: vec![255; 4],
+                    page: Some(deshcmd_viewer_host::native::PageInfo {
+                        number: 1,
+                        count: 2,
+                    }),
+                })
+            }),
+        }),
+    )]));
+    previews.update_quick(Some(&a), &[&b], true, &[]);
+    assert_eq!(
+        calls.recv_timeout(TIMEOUT).unwrap(),
+        (a.path.clone(), false)
+    );
+    wait_for(|| {
+        previews.update_quick(Some(&a), &[&b], true, &[]);
+        previews.warm_cache.len() == 1
+    });
+    assert_eq!(calls.recv_timeout(TIMEOUT).unwrap(), (b.path.clone(), true));
+    previews.update_quick(Some(&b), &[], true, &[]);
+    assert!(matches!(
+        previews.get(&b, QUICK_PIXELS),
+        Some(CachedPreview::Page(first)) if first.info.number == 1 && first.info.count == 2
+    ));
+    assert!(previews.warm_cache.is_empty());
+    assert!(calls.try_recv().is_err());
+    assert!(builtin.try_recv().is_err());
+    assert!(!previews.pages.has_worker());
 }

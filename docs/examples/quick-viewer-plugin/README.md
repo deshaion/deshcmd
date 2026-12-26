@@ -10,6 +10,6 @@ This Rust viewer shows a heading, selectable text, a code block, and a list item
 4. Click **Rescan**, enable `org.deshcmd.example`, and save. Select [hello.qvdemo](hello.qvdemo) in a file pane and open Quick View.
 5. Open the sample once to load the viewer, then copy it to a few nearby names and move the cursor between them. DeshCmd can reuse a warmed snapshot as each file gains focus. Set `prefetch` to `off` in the manifest to try foreground-only rendering. Rescan and approve the changed package. Restart DeshCmd if the previous version was loaded.
 
-The [source](src/lib.rs) implements `Viewer` with the [Rust SDK](../../../crates/deshcmd-viewer-sdk/src/lib.rs). The SDK also supports RGBA surfaces and optional inline styles for document blocks. DeshCmd owns rendering, scrolling, and cache limits.
+The [source](src/lib.rs) implements `Viewer` with the [Rust SDK](../../../crates/deshcmd-viewer-sdk/src/lib.rs). The SDK also supports RGBA surfaces and optional inline styles for document blocks. ABI v1.3 adds `paged-surface.v1` with page metadata and the `SHOW_PAGE` session action. See the [PDF plugin](../../../viewer-plugins/pdf/README.md) for an interactive viewer. DeshCmd owns rendering, scrolling, and cache limits.
 
 Keep the standalone projects in `viewer-plugins/markdown/`, `viewer-plugins/pdf/`, and `viewer-plugins/media/`. The media plugin covers both audio and video. These folders are ignored by Git and excluded from the host workspace so each project can move to its own repository.

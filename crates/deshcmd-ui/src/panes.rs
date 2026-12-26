@@ -1912,6 +1912,10 @@ fn show_preview(
                         .inner,
                 );
             }
+            Some(CachedPreview::Page(first)) => {
+                let first = first.clone();
+                previews.show_page(&mut ui, entry, &first);
+            }
             Some(CachedPreview::Document(blocks)) => {
                 let id = ui.scope_id().with((
                     "plugin-document",

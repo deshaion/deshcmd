@@ -1,3 +1,4 @@
+mod pages;
 pub(crate) mod plugins;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,6 +13,7 @@ use deshcmd_engine::{
 };
 use deshcmd_viewer_host::native::{Block, Snapshot};
 use eframe::egui::{self, ColorImage, TextureHandle, vec2};
+use pages::{PageImage, Pages};
 use plugins::Provider;
 
 pub(crate) const QUICK_PIXELS: u32 = 720;
@@ -62,6 +64,7 @@ pub(crate) enum CachedPreview {
     Image(TextureHandle, egui::Vec2),
     Text(String),
     Document(Vec<Block>),
+    Page(PageImage),
     None,
 }
 
@@ -84,6 +87,8 @@ pub(crate) struct Previews {
     prediction_pool: Pool,
     gallery_pool: Pool,
     focus: Option<Key>,
+    pages: Pages,
+    page_tab: Option<u64>,
     focus_pending: bool,
     focus_loading_since: Option<Instant>,
     focus_completed_load: Option<Instant>,
@@ -155,6 +160,8 @@ impl Previews {
             ),
             gallery_pool: Pool::new(1, 32, wake),
             focus: None,
+            pages: Pages::default(),
+            page_tab: None,
             focus_pending: false,
             focus_loading_since: None,
             focus_completed_load: None,
@@ -236,6 +243,7 @@ impl Previews {
             }
         });
         if self.focus.as_ref().is_some_and(|key| !keep(key)) {
+            self.pages.clear(&self.ctx);
             self.focus_pool.retain(|_| false);
         }
         self.warm_pending.retain(|key, _| keep(key));
@@ -281,6 +289,11 @@ impl Previews {
     }
 
     pub(crate) fn update(&mut self, tab: &Tab, open: bool, page: Option<Range<usize>>) {
+        let page_tab = open.then_some(tab.id);
+        if self.page_tab != page_tab {
+            self.pages.clear(&self.ctx);
+            self.page_tab = page_tab;
+        }
         let focused = tab.current();
         let mut neighbors = Vec::new();
         if let (Some(position), Some(entry)) = (tab.cursor_position(), focused) {
@@ -361,6 +374,7 @@ impl Previews {
         let focus = current.as_ref().filter(|_| open);
         self.focus_completed_load = None;
         if self.focus.as_ref() != focus {
+            self.pages.clear(&self.ctx);
             self.focus_pool.retain(|_| false);
             self.focus_pending = false;
             self.focus_loading_since = None;
@@ -576,6 +590,23 @@ impl Previews {
         self.cached.get(&key)
     }
 
+    pub(crate) fn page_button_focused(&self, ctx: &egui::Context) -> bool {
+        self.pages.button_focused(ctx)
+    }
+
+    pub(crate) fn page_keyboard(&mut self, ctx: &egui::Context) {
+        self.pages.keyboard(ctx);
+    }
+
+    pub(crate) fn show_page(&mut self, ui: &mut egui::Ui, entry: &Entry, first: &PageImage) {
+        let key = self.quick_key(entry);
+        if self.focus.as_ref() == Some(&key)
+            && let Some(provider) = self.provider(entry).cloned()
+        {
+            self.pages.show(ui, &key, &provider, first);
+        }
+    }
+
     pub(crate) fn finish_frame(&mut self) {
         let pending = self.gallery_pending.len();
         self.gallery_ready = None;
@@ -607,8 +638,16 @@ impl Previews {
                 width,
                 height,
                 rgba,
+                page,
                 ..
-            }) => self.texture(&key, [width as usize, height as usize], &rgba),
+            }) => {
+                let size = [width as usize, height as usize];
+                if let Some(info) = page {
+                    CachedPreview::Page(PageImage::new(&self.ctx, &key, size, &rgba, info))
+                } else {
+                    self.texture(&key, size, &rgba)
+                }
+            }
         };
         self.cached.insert(key.clone(), cached);
         self.order.push_back((key, bytes));
@@ -647,7 +686,9 @@ fn payload_bytes(payload: &Payload) -> usize {
                     Preview::Unavailable => 0,
                 }
         }
-        Payload::Plugin(Snapshot::Surface { rgba, .. }) => rgba.capacity(),
+        Payload::Plugin(Snapshot::Surface { rgba, page, .. }) => {
+            rgba.capacity() + page.map_or(0, |_| size_of::<deshcmd_viewer_host::native::PageInfo>())
+        }
         Payload::Plugin(Snapshot::Document(blocks)) => {
             blocks.capacity() * size_of::<Block>()
                 + blocks

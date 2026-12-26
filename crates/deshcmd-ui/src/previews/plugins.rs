@@ -10,10 +10,12 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-const FOREGROUND_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const FOREGROUND_BYTES: u64 = 16 * 1024 * 1024;
+type LoadedViewer = Arc<OnceLock<Result<NativeViewer, LoadError>>>;
 type DecodePlugin = dyn Fn(&Key, bool, &Cancellation) -> Result<Snapshot, String> + Send + Sync;
 
 pub(crate) struct Provider {
+    pub(super) native: Option<LoadedViewer>,
     pub(super) identity: Option<(PathBuf, String)>,
     pub(super) nearby: Box<dyn Fn() -> bool + Send + Sync>,
     pub(super) decode: Box<DecodePlugin>,
@@ -25,6 +27,7 @@ impl Provider {
         let viewer = Arc::<OnceLock<Result<NativeViewer, LoadError>>>::default();
         let capability = Arc::clone(&viewer);
         Self {
+            native: Some(viewer.clone()),
             identity: Some((package.directory.clone(), package.fingerprint.clone())),
             nearby: Box::new(move || {
                 nearby
@@ -56,22 +59,18 @@ impl Provider {
                     .ok_or_else(String::new)?
                     .as_ref()
                     .map_err(load_notice)?;
-                let mut revision = DefaultHasher::new();
-                key.revision.hash(&mut revision);
-                key.plugin_refresh.hash(&mut revision);
-                let request = PreviewRequest {
-                    path: &key.path,
-                    revision: revision.finish(),
-                    width: key.pixels,
-                    height: key.pixels,
-                    scale_milli: 1000,
-                    max_bytes: if speculative {
+                let cancelled = || cancel.cancelled();
+                let request = request(
+                    key,
+                    (key.pixels, key.pixels),
+                    1000,
+                    if speculative {
                         SPECULATIVE_BYTES as u64
                     } else {
                         FOREGROUND_BYTES
                     },
-                    cancelled: &|| cancel.cancelled(),
-                };
+                    &cancelled,
+                );
                 let result = if speculative {
                     viewer.prefetch(&request)
                 } else {
@@ -83,7 +82,28 @@ impl Provider {
     }
 }
 
-fn preview_notice(error: PreviewError, speculative: bool) -> String {
+pub(super) fn request<'a>(
+    key: &'a Key,
+    (width, height): (u32, u32),
+    scale_milli: u32,
+    max_bytes: u64,
+    cancelled: &'a dyn Fn() -> bool,
+) -> PreviewRequest<'a> {
+    let mut revision = DefaultHasher::new();
+    key.revision.hash(&mut revision);
+    key.plugin_refresh.hash(&mut revision);
+    PreviewRequest {
+        path: &key.path,
+        revision: revision.finish(),
+        width,
+        height,
+        scale_milli,
+        max_bytes,
+        cancelled,
+    }
+}
+
+pub(super) fn preview_notice(error: PreviewError, speculative: bool) -> String {
     if speculative {
         return String::new();
     }
