@@ -1326,10 +1326,10 @@ impl App {
         }
         let side = self.engine.settings.active;
         let editing = self.text_field_focused(ctx);
-        let page_button_focused =
-            self.interface.quick.is_some() && self.previews.page_button_focused(ctx);
+        let preview_control_focused =
+            self.interface.quick.is_some() && self.previews.preview_control_focused(ctx);
         if self.interface.quick.is_some() && !editing {
-            self.previews.page_keyboard(ctx);
+            self.previews.viewer_keyboard(ctx);
         }
         let pressed = |mods, key| ctx.input_mut(|input| input.consume_key(mods, key));
         let just = |key| pressed(egui::Modifiers::NONE, key);
@@ -1511,7 +1511,9 @@ impl App {
         if alt(Key::ArrowRight) {
             actions.push(Action::Command(Command::Forward(side)));
         }
-        let left = exact(egui::Modifiers::NONE, Key::ArrowLeft);
+        let viewer_slider_focused =
+            self.interface.quick.is_some() && self.previews.viewer_slider_focused(ctx);
+        let left = !viewer_slider_focused && exact(egui::Modifiers::NONE, Key::ArrowLeft);
         if left {
             stop_widget_navigation();
         }
@@ -1551,7 +1553,7 @@ impl App {
                 actions.push(Action::Command(Command::Step(side, step, extend)));
             }
         }
-        if ((!page_button_focused && just(Key::Space)) || just(Key::Insert))
+        if ((!preview_control_focused && just(Key::Space)) || just(Key::Insert))
             && let Some(entry) = self.engine.tab(side).current()
         {
             actions.push(Action::Command(Command::Select(
@@ -1560,7 +1562,7 @@ impl App {
                 engine::Select::Toggle,
             )));
         }
-        if !page_button_focused {
+        if !preview_control_focused {
             if exact(egui::Modifiers::SHIFT, Key::Enter) {
                 if let Some(entry) = self.engine.tab(side).current()
                     && !entry.is_dir()
@@ -1574,7 +1576,7 @@ impl App {
                 actions.push(Action::Open(side, entry, false));
             }
         }
-        if exact(egui::Modifiers::NONE, Key::ArrowRight) {
+        if !viewer_slider_focused && exact(egui::Modifiers::NONE, Key::ArrowRight) {
             stop_widget_navigation();
             if let Some(entry) = self
                 .engine
@@ -2127,6 +2129,9 @@ impl eframe::App for App {
             self.interface.about = None;
         }
         self.update_dialog(&ctx);
+        let source = self.interface.quick.unwrap_or(self.engine.settings.active);
+        self.previews
+            .stop_obsolete_audio(self.engine.tab(source), self.interface.quick.is_some());
         self.publish_text_clipboard(&ctx);
         self.record_notice();
         if !self.interface.show_bottom_bar

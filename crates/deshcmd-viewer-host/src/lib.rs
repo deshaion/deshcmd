@@ -250,7 +250,7 @@ fn read_package(dir: &Path) -> io::Result<Package> {
     if !m.views.iter().any(|v| {
         matches!(
             v.as_str(),
-            "document.v1" | "surface.v1" | "paged-surface.v1"
+            "document.v1" | "surface.v1" | "paged-surface.v1" | "audio.v1"
         )
     }) {
         return Err(invalid("no supported view format"));

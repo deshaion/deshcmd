@@ -129,6 +129,12 @@ fn quick_view_prefetch_latency() {
                     let handle = match app.previews.get(entry, QUICK_PIXELS) {
                         Some(CachedPreview::Image(handle, _)) => handle,
                         Some(CachedPreview::Page(first)) => &first.texture,
+                        Some(CachedPreview::Interactive(frame)) => {
+                            let Some(texture) = frame.texture() else {
+                                return false;
+                            };
+                            texture
+                        }
                         _ => return false,
                     };
                     ctx.tessellate(output.shapes, output.pixels_per_point).iter().any(|shape| {

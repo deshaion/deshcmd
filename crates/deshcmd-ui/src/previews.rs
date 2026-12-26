@@ -1,3 +1,5 @@
+mod audio;
+mod interactive;
 mod pages;
 pub(crate) mod plugins;
 
@@ -7,11 +9,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use audio::Audio;
 use deshcmd_engine::{
     self as engine, ArchiveSource, Entry, Kind, Preview, Tab,
     read_pool::{Cancellation, ReadPool},
 };
-use deshcmd_viewer_host::native::{Block, Snapshot};
+use deshcmd_viewer_host::native::{AudioInfo, Block, Snapshot};
 use eframe::egui::{self, ColorImage, TextureHandle, vec2};
 use pages::{PageImage, Pages};
 use plugins::Provider;
@@ -64,7 +67,9 @@ pub(crate) enum CachedPreview {
     Image(TextureHandle, egui::Vec2),
     Text(String),
     Document(Vec<Block>),
+    Interactive(Arc<interactive::Frame>),
     Page(PageImage),
+    Audio(AudioInfo),
     None,
 }
 
@@ -87,8 +92,10 @@ pub(crate) struct Previews {
     prediction_pool: Pool,
     gallery_pool: Pool,
     focus: Option<Key>,
+    interactive: interactive::Interactive,
     pages: Pages,
-    page_tab: Option<u64>,
+    audio: Audio,
+    quick_tab: Option<u64>,
     focus_pending: bool,
     focus_loading_since: Option<Instant>,
     focus_completed_load: Option<Instant>,
@@ -160,8 +167,10 @@ impl Previews {
             ),
             gallery_pool: Pool::new(1, 32, wake),
             focus: None,
+            interactive: interactive::Interactive::default(),
             pages: Pages::default(),
-            page_tab: None,
+            audio: Audio::default(),
+            quick_tab: None,
             focus_pending: false,
             focus_loading_since: None,
             focus_completed_load: None,
@@ -244,6 +253,8 @@ impl Previews {
         });
         if self.focus.as_ref().is_some_and(|key| !keep(key)) {
             self.pages.clear(&self.ctx);
+            self.interactive.clear(&self.ctx);
+            self.audio.clear(&self.ctx);
             self.focus_pool.retain(|_| false);
         }
         self.warm_pending.retain(|key, _| keep(key));
@@ -289,10 +300,12 @@ impl Previews {
     }
 
     pub(crate) fn update(&mut self, tab: &Tab, open: bool, page: Option<Range<usize>>) {
-        let page_tab = open.then_some(tab.id);
-        if self.page_tab != page_tab {
+        let quick_tab = open.then_some(tab.id);
+        if self.quick_tab != quick_tab {
             self.pages.clear(&self.ctx);
-            self.page_tab = page_tab;
+            self.interactive.clear(&self.ctx);
+            self.audio.clear(&self.ctx);
+            self.quick_tab = quick_tab;
         }
         let focused = tab.current();
         let mut neighbors = Vec::new();
@@ -375,6 +388,8 @@ impl Previews {
         self.focus_completed_load = None;
         if self.focus.as_ref() != focus {
             self.pages.clear(&self.ctx);
+            self.interactive.clear(&self.ctx);
+            self.audio.clear(&self.ctx);
             self.focus_pool.retain(|_| false);
             self.focus_pending = false;
             self.focus_loading_since = None;
@@ -590,12 +605,56 @@ impl Previews {
         self.cached.get(&key)
     }
 
-    pub(crate) fn page_button_focused(&self, ctx: &egui::Context) -> bool {
-        self.pages.button_focused(ctx)
+    pub(crate) fn preview_control_focused(&self, ctx: &egui::Context) -> bool {
+        self.interactive.focused(ctx, false)
+            || self.pages.button_focused(ctx)
+            || self.audio.control_focused(ctx)
     }
 
-    pub(crate) fn page_keyboard(&mut self, ctx: &egui::Context) {
+    pub(crate) fn viewer_keyboard(&mut self, ctx: &egui::Context) {
         self.pages.keyboard(ctx);
+        self.interactive.keyboard(ctx);
+    }
+
+    pub(crate) fn viewer_slider_focused(&self, ctx: &egui::Context) -> bool {
+        self.interactive.focused(ctx, true) || self.audio.slider_focused(ctx)
+    }
+
+    pub(crate) fn show_interactive(
+        &mut self,
+        ui: &mut egui::Ui,
+        entry: &Entry,
+        frame: Arc<interactive::Frame>,
+    ) -> Option<egui::Id> {
+        let key = self.quick_key(entry);
+        if self.focus.as_ref() != Some(&key) {
+            return None;
+        }
+        let provider = self.provider(entry)?.clone();
+        self.interactive
+            .show(ui, &key, &provider, frame, &mut self.audio)
+    }
+
+    pub(crate) fn show_audio(&mut self, ui: &mut egui::Ui, entry: &Entry, info: &AudioInfo) {
+        let key = self.quick_key(entry);
+        if self.focus.as_ref() == Some(&key)
+            && let Some(provider) = self.provider(entry).cloned()
+        {
+            self.audio.show(ui, &key, &provider, info);
+        }
+    }
+
+    pub(crate) fn stop_obsolete_audio(&mut self, tab: &Tab, open: bool) {
+        if self.audio.is_active()
+            && (!open
+                || self.quick_tab != Some(tab.id)
+                || tab.pending_navigation().is_some()
+                || tab
+                    .current()
+                    .is_none_or(|entry| self.focus.as_ref() != Some(&self.quick_key(entry))))
+        {
+            self.audio.clear(&self.ctx);
+        }
     }
 
     pub(crate) fn show_page(&mut self, ui: &mut egui::Ui, entry: &Entry, first: &PageImage) {
@@ -634,6 +693,14 @@ impl Previews {
                 }
             }
             Payload::Plugin(Snapshot::Document(blocks)) => CachedPreview::Document(blocks),
+            Payload::Plugin(Snapshot::Interactive {
+                interaction,
+                content,
+            }) => interactive::Frame::new(&self.ctx, &key, interaction, *content)
+                .map_or(CachedPreview::None, CachedPreview::Interactive),
+            Payload::Plugin(Snapshot::Audio(info)) => CachedPreview::Audio(info),
+            // PCM is accepted only by an active session, never by prepare or prefetch.
+            Payload::Plugin(Snapshot::Pcm { .. }) => CachedPreview::None,
             Payload::Plugin(Snapshot::Surface {
                 width,
                 height,
@@ -686,10 +753,22 @@ fn payload_bytes(payload: &Payload) -> usize {
                     Preview::Unavailable => 0,
                 }
         }
-        Payload::Plugin(Snapshot::Surface { rgba, page, .. }) => {
+        Payload::Plugin(snapshot) => snapshot_bytes(snapshot),
+    }
+}
+
+fn snapshot_bytes(snapshot: &Snapshot) -> usize {
+    match snapshot {
+        Snapshot::Interactive {
+            interaction,
+            content,
+        } => interaction.bytes() + snapshot_bytes(content),
+        Snapshot::Surface { rgba, page, .. } => {
             rgba.capacity() + page.map_or(0, |_| size_of::<deshcmd_viewer_host::native::PageInfo>())
         }
-        Payload::Plugin(Snapshot::Document(blocks)) => {
+        Snapshot::Audio(info) => size_of::<AudioInfo>() + info.title.capacity(),
+        Snapshot::Pcm { frames, .. } => frames.capacity() * size_of::<[f32; 2]>(),
+        Snapshot::Document(blocks) => {
             blocks.capacity() * size_of::<Block>()
                 + blocks
                     .iter()

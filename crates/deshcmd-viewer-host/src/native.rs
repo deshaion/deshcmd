@@ -1,7 +1,11 @@
 //! Worker-side loading and validation for explicitly approved native viewers.
 use crate::{Package, Prefetch, read_package};
-use deshcmd_viewer_abi as abi;
-pub use deshcmd_viewer_abi::{EMPHASIS, INLINE_CODE, SHOW_PAGE, STRIKETHROUGH, STRONG, TextRun};
+mod interaction;
+pub use deshcmd_viewer_abi as abi;
+pub use deshcmd_viewer_abi::{
+    EMPHASIS, INLINE_CODE, MAX_PCM_FRAMES, SEEK_AUDIO, SHOW_PAGE, STRIKETHROUGH, STRONG, TextRun,
+};
+pub use interaction::{Control, Interaction};
 use libloading::Library;
 use std::{
     collections::HashMap,
@@ -64,8 +68,24 @@ pub struct PageInfo {
     pub count: u32,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioInfo {
+    pub rate: u32,
+    pub frames: u64,
+    pub title: String,
+}
+
+#[derive(Debug, PartialEq)]
 pub enum Snapshot {
+    Interactive {
+        interaction: Interaction,
+        content: Box<Snapshot>,
+    },
+    Audio(AudioInfo),
+    Pcm {
+        frames: Vec<[f32; 2]>,
+        end: bool,
+    },
     Document(Vec<Block>),
     Surface {
         width: u32,
@@ -213,7 +233,7 @@ impl NativeViewer {
     }
 
     pub fn prepare(&self, request: &PreviewRequest<'_>) -> Result<Snapshot, PreviewError> {
-        self.render(request, Some(1), |raw, sink| {
+        self.render(request, Some(1), None, |raw, sink| {
             // SAFETY: Both ABI records and callbacks stay live through this call.
             unsafe { (self.calls.prepare)(raw, sink) }
         })
@@ -223,7 +243,7 @@ impl NativeViewer {
         let Some(prefetch) = self.calls.prefetch.filter(|_| self.prefetch_enabled) else {
             return Err(PreviewError::Skip);
         };
-        self.render(request, Some(1), |raw, sink| {
+        self.render(request, Some(1), None, |raw, sink| {
             // SAFETY: Both ABI records and callbacks stay live through this call.
             unsafe { prefetch(raw, sink) }
         })
@@ -276,40 +296,71 @@ impl NativeViewer {
         &self,
         request: &PreviewRequest<'_>,
         expected_page: Option<u32>,
+        pcm_settings: Option<&[abi::ControlValue]>,
         call: impl FnOnce(*const abi::Request, *const abi::Sink) -> u32,
     ) -> Result<Snapshot, PreviewError> {
         let _lock = self.lock()?;
         let raw = RawRequest::new(request, self.calls.views)?;
+        let pcm_only = pcm_settings.is_some();
         let mut output = Output {
             remaining: raw.budget,
             document_remaining: raw.document_budget(),
-            views: self.calls.views,
+            views: if pcm_only {
+                abi::AUDIO
+            } else {
+                self.calls.views
+            },
             dimensions: (request.width, request.height),
             expected_page,
+            pcm_only,
+            interaction: None,
             snapshot: None,
             failure: None,
         };
-        let sink = abi::SinkWithPages {
-            prefix: abi::SinkWithStyles {
-                prefix: abi::Sink {
-                    size: size_of::<abi::SinkWithPages>() as u32,
-                    context: ptr::from_mut(&mut output).cast(),
-                    block: Some(block),
-                    surface: Some(surface),
+        let sink = abi::SinkWithInteraction {
+            prefix: abi::SinkWithAudio {
+                prefix: abi::SinkWithPages {
+                    prefix: abi::SinkWithStyles {
+                        prefix: abi::Sink {
+                            size: size_of::<abi::SinkWithInteraction>() as u32,
+                            context: ptr::from_mut(&mut output).cast(),
+                            block: Some(block),
+                            surface: Some(surface),
+                        },
+                        styled_block: Some(styled_block),
+                    },
+                    paged_surface: Some(paged_surface),
                 },
-                styled_block: Some(styled_block),
+                audio_info: Some(audio_info),
+                pcm: Some(pcm),
             },
-            paged_surface: Some(paged_surface),
+            interaction: Some(interaction::interaction),
+            control: Some(interaction::control),
         };
         let code = {
-            let record = raw.record();
+            let mut prefix = raw.record();
+            let values = pcm_settings.unwrap_or_default();
+            if pcm_only && self.calls.views & abi::INTERACTION != 0 {
+                prefix.prefix.size = size_of::<abi::RequestWithControls>() as u32;
+            }
+            let record = abi::RequestWithControls {
+                prefix,
+                values: values.as_ptr(),
+                count: values.len() as u32,
+            };
             // Preserve the full record provenance for optional suffix readers.
             call((&raw const record).cast(), (&raw const sink).cast())
         };
         let result = match output.failure {
             Some(error) => Err(error),
             None if cancelled(request) => Err(PreviewError::Cancelled),
-            None => status(code).and_then(|()| output.snapshot.ok_or(PreviewError::InvalidOutput)),
+            None => status(code).and_then(|()| {
+                let content = output.snapshot.ok_or(PreviewError::InvalidOutput)?;
+                match output.interaction {
+                    Some(ui) => ui.attach(content),
+                    None => Ok(content),
+                }
+            }),
         };
         if result == Err(PreviewError::InvalidOutput) {
             self.gate.invalid.store(true, Ordering::Relaxed);
@@ -326,7 +377,11 @@ pub struct ViewerSession {
     close: abi::Close,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerEvent {
+    Pointer { kind: u32, x: u32, y: u32 },
+    Scroll(i64),
+    UiTick,
     Action { id: u64, value: i64 },
     Resize,
     Tick,
@@ -338,8 +393,32 @@ impl ViewerSession {
         request: &PreviewRequest<'_>,
         event: ViewerEvent,
     ) -> Result<Snapshot, PreviewError> {
+        self.step_with_controls(request, event, &[])
+    }
+
+    /// Supply the latest plugin-defined slider and toggle values to the PCM session.
+    pub fn step_with_controls(
+        &mut self,
+        request: &PreviewRequest<'_>,
+        event: ViewerEvent,
+        controls: &[abi::ControlValue],
+    ) -> Result<Snapshot, PreviewError> {
+        if controls.len() > abi::MAX_CONTROLS as usize {
+            return Err(PreviewError::Limit);
+        }
         let (kind, action, value) = match event {
             ViewerEvent::Action { id, value } => (abi::ACTION, id, value),
+            ViewerEvent::Pointer { kind, x, y }
+                if matches!(
+                    kind,
+                    abi::POINTER_CLICK | abi::POINTER_DRAG | abi::POINTER_RELEASE
+                ) =>
+            {
+                (kind, u64::from(x), i64::from(y))
+            }
+            ViewerEvent::Pointer { .. } => return Err(PreviewError::Unsupported),
+            ViewerEvent::Scroll(delta) => (abi::SCROLL, 0, delta),
+            ViewerEvent::UiTick => (abi::UI_TICK, 0, 0),
             ViewerEvent::Resize => (abi::RESIZE, 0, 0),
             ViewerEvent::Tick => (abi::TICK, 0, 0),
         };
@@ -351,10 +430,17 @@ impl ViewerSession {
         };
         let expected_page = (kind == abi::ACTION && action == abi::SHOW_PAGE)
             .then(|| u32::try_from(value).unwrap_or(0));
-        self.viewer.render(request, expected_page, |raw, sink| {
-            // SAFETY: The records are live and this caller exclusively owns the handle.
-            unsafe { (self.step)(self.handle.as_ptr(), raw, &event, sink) }
-        })
+        let pcm_only = self.viewer.calls.views & abi::AUDIO != 0
+            && (kind == abi::TICK || kind == abi::ACTION && action == abi::SEEK_AUDIO);
+        self.viewer.render(
+            request,
+            expected_page,
+            pcm_only.then_some(controls),
+            |raw, sink| {
+                // SAFETY: The records are live and this caller exclusively owns the handle.
+                unsafe { (self.step)(self.handle.as_ptr(), raw, &event, sink) }
+            },
+        )
     }
 }
 
@@ -434,11 +520,13 @@ unsafe fn read_table(table: *const abi::Header, package: &Package) -> Result<Cal
             "document.v1" => abi::DOCUMENT,
             "surface.v1" => abi::SURFACE,
             "paged-surface.v1" => abi::PAGED_SURFACE,
+            "audio.v1" if header.minor >= 4 => abi::AUDIO,
+            "interaction.v1" if header.minor >= 5 => abi::INTERACTION,
             _ => 0,
         };
     }
     views &= header.views;
-    if views == 0 {
+    if views & !abi::INTERACTION == 0 {
         return Err(LoadError::Incompatible("no shared view format"));
     }
     let prepare = prefix
@@ -458,8 +546,10 @@ unsafe fn read_table(table: *const abi::Header, package: &Package) -> Result<Cal
         (Some(open), Some(step), Some(close)) => Some((open, step, close)),
         _ => return Err(LoadError::Incompatible("incomplete session functions")),
     };
-    if views & abi::PAGED_SURFACE != 0 && session.is_none() {
-        return Err(LoadError::Incompatible("paged surfaces require sessions"));
+    if views & (abi::PAGED_SURFACE | abi::AUDIO | abi::INTERACTION) != 0 && session.is_none() {
+        return Err(LoadError::Incompatible(
+            "interactive view requires session functions",
+        ));
     }
     Ok(Calls {
         prepare,
@@ -581,6 +671,8 @@ struct Output {
     views: u64,
     dimensions: (u32, u32),
     expected_page: Option<u32>,
+    pcm_only: bool,
+    interaction: Option<Interaction>,
     snapshot: Option<Snapshot>,
     failure: Option<PreviewError>,
 }
@@ -717,6 +809,72 @@ unsafe fn write_block(
     )
 }
 
+unsafe extern "C" fn audio_info(
+    context: *mut c_void,
+    rate: u32,
+    frames: u64,
+    title: abi::Span,
+) -> u32 {
+    // SAFETY: The host supplies this context during render.
+    let output = unsafe { &mut *context.cast::<Output>() };
+    let supported = output.views & abi::AUDIO != 0 && !output.pcm_only;
+    output.write(title.len.saturating_add(16), false, |snapshot| {
+        if !supported
+            || snapshot.is_some()
+            || !(8000..=192000).contains(&rate)
+            || frames > i64::MAX as u64
+            || title.len > 4096
+            || title.len != 0 && title.data.is_null()
+        {
+            return Err(PreviewError::InvalidOutput);
+        }
+        // SAFETY: Length and pointer have been checked against the ABI contract.
+        let title =
+            std::str::from_utf8(unsafe { span(title) }).map_err(|_| PreviewError::InvalidOutput)?;
+        *snapshot = Some(Snapshot::Audio(AudioInfo {
+            rate,
+            frames,
+            title: title.into(),
+        }));
+        Ok(())
+    })
+}
+
+unsafe extern "C" fn pcm(context: *mut c_void, samples: *const f32, count: u32, end: u32) -> u32 {
+    // SAFETY: The host supplies this context during render.
+    let output = unsafe { &mut *context.cast::<Output>() };
+    let supported = output.pcm_only;
+    output.write(u64::from(count) * 8, false, |snapshot| {
+        if !supported
+            || snapshot.is_some()
+            || count > abi::MAX_PCM_FRAMES
+            || end > 1
+            || count == 0 && end == 0
+            || count != 0 && (samples.is_null() || !samples.is_aligned())
+        {
+            return Err(PreviewError::InvalidOutput);
+        }
+        let frames = if count == 0 {
+            &[]
+        } else {
+            // SAFETY: The ABI requires a live array of count stereo pairs.
+            unsafe { std::slice::from_raw_parts(samples.cast::<[f32; 2]>(), count as usize) }
+        };
+        if frames
+            .iter()
+            .flatten()
+            .any(|sample| !(-1.0..=1.0).contains(sample))
+        {
+            return Err(PreviewError::InvalidOutput);
+        }
+        *snapshot = Some(Snapshot::Pcm {
+            frames: frames.to_vec(),
+            end: end != 0,
+        });
+        Ok(())
+    })
+}
+
 unsafe extern "C" fn surface(
     context: *mut c_void,
     width: u32,
@@ -810,6 +968,65 @@ mod tests {
     }
 
     #[test]
+    fn pcm_is_bounded_and_only_accepted_in_audio_steps() {
+        let emit = |pcm_only, samples: &[[f32; 2]], end, budget| {
+            let mut output = Output {
+                remaining: budget,
+                document_remaining: budget,
+                views: abi::AUDIO,
+                dimensions: (0, 0),
+                expected_page: None,
+                pcm_only,
+                interaction: None,
+                snapshot: None,
+                failure: None,
+            };
+            // SAFETY: The context and all advertised sample pairs are live.
+            unsafe {
+                pcm(
+                    ptr::from_mut(&mut output).cast(),
+                    samples.as_ptr().cast(),
+                    samples.len() as u32,
+                    end,
+                );
+            }
+            output
+                .failure
+                .map_or_else(|| Ok(output.snapshot.unwrap()), Err)
+        };
+        let samples = [[0.5, -0.5]];
+        assert_eq!(
+            emit(true, &samples, 0, 8),
+            Ok(Snapshot::Pcm {
+                frames: samples.to_vec(),
+                end: false
+            })
+        );
+        assert_eq!(
+            emit(false, &samples, 0, 8),
+            Err(PreviewError::InvalidOutput)
+        );
+        assert_eq!(
+            emit(true, &[[f32::NAN, 0.]], 0, 8),
+            Err(PreviewError::InvalidOutput)
+        );
+        assert_eq!(emit(true, &samples, 0, 7), Err(PreviewError::Limit));
+        assert_eq!(emit(true, &[], 0, 0), Err(PreviewError::InvalidOutput));
+        assert_eq!(
+            emit(true, &[], 1, 0),
+            Ok(Snapshot::Pcm {
+                frames: vec![],
+                end: true
+            })
+        );
+        let oversized = vec![[0.; 2]; abi::MAX_PCM_FRAMES as usize + 1];
+        assert_eq!(
+            emit(true, &oversized, 0, 65536),
+            Err(PreviewError::InvalidOutput)
+        );
+    }
+
+    #[test]
     fn validates_styled_ranges_and_charges_their_bytes() {
         let text = "aéz";
         let cost = text.len() as u64 + abi::DOCUMENT_BLOCK_BYTES + 2 * size_of::<TextRun>() as u64;
@@ -832,6 +1049,8 @@ mod tests {
                 views: abi::DOCUMENT,
                 dimensions: (1, 1),
                 expected_page: None,
+                pcm_only: false,
+                interaction: None,
                 snapshot: None,
                 failure: None,
             };
@@ -883,6 +1102,8 @@ mod tests {
                 views: abi::PAGED_SURFACE,
                 dimensions: (1, 1),
                 expected_page: Some(2),
+                pcm_only: false,
+                interaction: None,
                 snapshot: None,
                 failure: None,
             };

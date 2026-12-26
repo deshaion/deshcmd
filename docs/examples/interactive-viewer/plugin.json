@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "dev.deshhub.deshcmd.byteplot",
+  "version": "0.1.0",
+  "abi_major": 1,
+  "libraries": {
+    "x86_64-unknown-linux-gnu": "libbyte_plot.so",
+    "aarch64-unknown-linux-gnu": "libbyte_plot.so",
+    "x86_64-apple-darwin": "libbyte_plot.dylib",
+    "aarch64-apple-darwin": "libbyte_plot.dylib",
+    "x86_64-pc-windows-msvc": "byte_plot.dll",
+    "aarch64-pc-windows-msvc": "byte_plot.dll"
+  },
+  "extensions": ["qvplot"],
+  "views": ["document.v1", "surface.v1", "interaction.v1"],
+  "prefetch": "nearby"
+}

@@ -1,8 +1,6 @@
 use super::{Key, plugins};
 use deshcmd_engine::read_pool::{Cancellation, ReadPool};
-use deshcmd_viewer_host::native::{
-    PageInfo, PreviewRequest, SHOW_PAGE, Snapshot, ViewerEvent, ViewerSession,
-};
+use deshcmd_viewer_host::native::{PageInfo, SHOW_PAGE, Snapshot, ViewerEvent, ViewerSession};
 use eframe::egui::{self, ColorImage, Id, Key as InputKey, TextureHandle, Vec2, vec2};
 use std::sync::Arc;
 
@@ -373,7 +371,7 @@ fn render_page(
     // Open lazily. A promoted first page never reaches this worker.
     let (_, session) = match session {
         Some(existing) => existing,
-        empty => empty.insert((generation, open_page(provider, &request)?)),
+        empty => empty.insert((generation, provider.open(&request)?)),
     };
     session
         .step(
@@ -383,21 +381,6 @@ fn render_page(
                 value: i64::from(target.page),
             },
         )
-        .map_err(|error| plugins::preview_notice(error, false))
-}
-
-fn open_page(
-    provider: &plugins::Provider,
-    request: &PreviewRequest<'_>,
-) -> Result<ViewerSession, String> {
-    let viewer = provider
-        .native
-        .as_ref()
-        .and_then(|native| native.get())
-        .and_then(|loaded| loaded.as_ref().ok())
-        .ok_or_else(|| "The paged viewer is unavailable.".to_string())?;
-    viewer
-        .open(request)
         .map_err(|error| plugins::preview_notice(error, false))
 }
 
@@ -766,7 +749,12 @@ mod tests {
             frame_contains(&output.shapes, "Page 1 of 2")
         });
         assert!(!app.previews.pages.has_worker());
-        let id = app.previews.pages.id();
+        assert!(!app.previews.interactive.has_worker());
+        let id = if app.previews.interactive.image_size().is_some() {
+            app.previews.interactive.id()
+        } else {
+            app.previews.pages.id()
+        };
         ctx.memory_mut(|memory| memory.request_focus(id));
         draw(&mut app, size, press(InputKey::PageDown));
         wait(&mut draw, &mut app, size, &|_, output| {
@@ -784,15 +772,20 @@ mod tests {
         select(&mut app, note);
         draw(&mut app, size, vec![]);
         assert!(app.previews.pages.active.is_none());
+        assert!(app.previews.interactive.image_size().is_none());
         select(&mut app, pdf);
         let output = draw(&mut app, size, vec![]);
         assert!(frame_contains(&output.shapes, "Page 1 of 2"));
         draw(&mut app, size, press(InputKey::F3));
         assert!(app.interface.quick.is_none());
         assert!(app.previews.pages.active.is_none());
+        assert!(app.previews.interactive.image_size().is_none());
     }
 
     fn rendered_size(app: &crate::App) -> Vec2 {
+        if let Some(size) = app.previews.interactive.image_size() {
+            return size;
+        }
         app.previews
             .pages
             .active

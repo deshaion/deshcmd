@@ -2,7 +2,7 @@ use super::{Key, SPECULATIVE_BYTES};
 use deshcmd_engine::read_pool::Cancellation;
 use deshcmd_viewer_host::{
     Package, Prefetch,
-    native::{LoadError, NativeViewer, PreviewError, PreviewRequest, Snapshot},
+    native::{LoadError, NativeViewer, PreviewError, PreviewRequest, Snapshot, ViewerSession},
 };
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -22,6 +22,18 @@ pub(crate) struct Provider {
 }
 
 impl Provider {
+    pub(super) fn open(&self, request: &PreviewRequest<'_>) -> Result<ViewerSession, String> {
+        let viewer = self
+            .native
+            .as_ref()
+            .and_then(|native| native.get())
+            .and_then(|loaded| loaded.as_ref().ok())
+            .ok_or_else(|| "The interactive viewer is unavailable.".to_string())?;
+        viewer
+            .open(request)
+            .map_err(|error| preview_notice(error, false))
+    }
+
     pub(crate) unsafe fn native(package: Package) -> Self {
         let nearby = package.prefetch == Prefetch::Nearby;
         let viewer = Arc::<OnceLock<Result<NativeViewer, LoadError>>>::default();

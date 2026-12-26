@@ -1912,6 +1912,14 @@ fn show_preview(
                         .inner,
                 );
             }
+            Some(CachedPreview::Interactive(frame)) => {
+                let frame = frame.clone();
+                return previews.show_interactive(&mut ui, entry, frame);
+            }
+            Some(CachedPreview::Audio(info)) => {
+                let info = info.clone();
+                previews.show_audio(&mut ui, entry, &info);
+            }
             Some(CachedPreview::Page(first)) => {
                 let first = first.clone();
                 previews.show_page(&mut ui, entry, &first);

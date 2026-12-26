@@ -289,23 +289,19 @@ fn opens_warmed_image_and_steps_through_ready_neighbors_without_decoding_again()
     let (mut previews, jobs) = gated_previews();
     let (a, b, c) = (image("a"), image("b"), image("c"));
     previews.update_quick(Some(&a), &[&b, &c], false, &[]);
-    for _ in 0..2 {
+    for completed in 1..=3 {
         jobs.recv_timeout(TIMEOUT)
             .unwrap()
             .finish
             .send(pixel())
             .unwrap();
-        previews.update_quick(Some(&a), &[&b, &c], false, &[]);
+        // Pump completions as the UI does. The bounded pool cannot start
+        // another queued read until a ready result has been drained.
+        wait_for(|| {
+            previews.update_quick(Some(&a), &[&b, &c], false, &[]);
+            previews.warm_cache.len() == completed
+        });
     }
-    jobs.recv_timeout(TIMEOUT)
-        .unwrap()
-        .finish
-        .send(pixel())
-        .unwrap();
-    wait_for(|| {
-        previews.update_quick(Some(&a), &[&b, &c], false, &[]);
-        previews.warm_cache.len() == 3
-    });
     assert!(previews.cached.is_empty());
     for entry in [&a, &b, &c] {
         previews.update_quick(Some(entry), &[], true, &[]);
@@ -354,12 +350,12 @@ fn completes_the_page_without_filling_the_in_memory_neighbor_cache() {
         let job = jobs.recv_timeout(TIMEOUT).unwrap();
         assert!(decoded.insert(job.path));
         job.finish.send(pixel()).unwrap();
-        previews.update_quick(Some(&entries[0]), &[], false, &page);
+        wait_for(|| {
+            previews.update_quick(Some(&entries[0]), &[], false, &page);
+            previews.page_done.len() == decoded.len()
+        });
     }
-    wait_for(|| {
-        previews.update_quick(Some(&entries[0]), &[], false, &page);
-        previews.page_done.len() == entries.len()
-    });
+    assert_eq!(previews.page_done.len(), entries.len());
     assert_eq!(previews.warm_cache.len(), 1);
     assert!(previews.warm_pending.is_empty());
     assert!(jobs.try_recv().is_err());

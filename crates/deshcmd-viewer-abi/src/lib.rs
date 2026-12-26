@@ -3,7 +3,7 @@ use std::ffi::c_void;
 
 pub const SYMBOL: &[u8] = b"deshcmd_viewer_v1\0";
 pub const MAJOR: u32 = 1;
-pub const MINOR: u32 = 3;
+pub const MINOR: u32 = 5;
 pub const DOCUMENT_BLOCK_BYTES: u64 = 32;
 
 pub type Status = u32;
@@ -17,6 +17,41 @@ pub const ERROR: Status = 5;
 pub const DOCUMENT: u64 = 1;
 pub const SURFACE: u64 = 2;
 pub const PAGED_SURFACE: u64 = 4;
+pub const AUDIO: u64 = 8;
+pub const INTERACTION: u64 = 16;
+pub const CONTROL_BYTES: u64 = 64;
+pub const MAX_CONTROLS: u32 = 64;
+pub const BUTTON: u32 = 1;
+pub const TOGGLE: u32 = 2;
+pub const SLIDER: u32 = 3;
+pub const LABEL: u32 = 4;
+pub const ROW: u32 = 5;
+pub const MENU: u32 = 6;
+pub const END_MENU: u32 = 7;
+pub const TRANSPORT: u32 = 8;
+pub const TIMELINE: u32 = 9;
+pub const GAIN: u32 = 10;
+pub const CLOCK: u32 = 11;
+pub const ON_RESIZE: u32 = 1;
+pub const ON_POINTER: u32 = 2;
+pub const ON_SCROLL: u32 = 4;
+pub const KEY_PAGE_UP: u32 = 1;
+pub const KEY_PAGE_DOWN: u32 = 2;
+pub const KEY_MINUS: u32 = 3;
+pub const KEY_PLUS: u32 = 4;
+pub const KEY_SPACE: u32 = 5;
+pub const KEY_LEFT: u32 = 6;
+pub const KEY_RIGHT: u32 = 7;
+pub const KEY_UP: u32 = 8;
+pub const KEY_DOWN: u32 = 9;
+pub const POINTER_CLICK: u32 = 4;
+pub const POINTER_DRAG: u32 = 5;
+pub const POINTER_RELEASE: u32 = 6;
+pub const SCROLL: u32 = 7;
+pub const UI_TICK: u32 = 8;
+pub const MAX_PCM_FRAMES: u32 = 4096;
+/// Absolute source frame index. A tick continues from the previous batch.
+pub const SEEK_AUDIO: u64 = 2;
 pub const PAGE_METADATA_BYTES: u64 = 8;
 /// Absolute, one-based page number for a paged surface.
 pub const SHOW_PAGE: u64 = 1;
@@ -81,6 +116,21 @@ pub struct RequestWithSurfaceBudget {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControlValue {
+    pub action: u64,
+    pub value: i64,
+}
+
+/// Optional v1.5 tail on PCM steps. Values are borrowed for this call only.
+#[repr(C)]
+pub struct RequestWithControls {
+    pub prefix: RequestWithSurfaceBudget,
+    pub values: *const ControlValue,
+    pub count: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Event {
     pub size: u32,
@@ -123,6 +173,29 @@ pub type PagedSurface = unsafe extern "C" fn(*mut c_void, u32, u32, u32, Span, u
 pub struct SinkWithPages {
     pub prefix: SinkWithStyles,
     pub paged_surface: Option<PagedSurface>,
+}
+
+pub type AudioInfo = unsafe extern "C" fn(*mut c_void, u32, u64, Span) -> Status;
+pub type Pcm = unsafe extern "C" fn(*mut c_void, *const f32, u32, u32) -> Status;
+
+/// Optional v1.4 tail for audio.v1. PCM is stereo at the advertised source rate.
+#[repr(C)]
+pub struct SinkWithAudio {
+    pub prefix: SinkWithPages,
+    pub audio_info: Option<AudioInfo>,
+    pub pcm: Option<Pcm>,
+}
+
+/// Optional v1.5 tail. An interaction declaration precedes its controls.
+pub type Interaction = unsafe extern "C" fn(*mut c_void, u32, u32, u32) -> Status;
+pub type Control =
+    unsafe extern "C" fn(*mut c_void, u32, u64, Span, u32, i64, i64, i64, u32) -> Status;
+
+#[repr(C)]
+pub struct SinkWithInteraction {
+    pub prefix: SinkWithAudio,
+    pub interaction: Option<Interaction>,
+    pub control: Option<Control>,
 }
 
 pub type Render = unsafe extern "C" fn(*const Request, *const Sink) -> Status;
@@ -174,6 +247,12 @@ mod tests {
         assert_eq!(offset_of!(Table, prefetch), size_of::<Prefix>());
         assert_eq!(offset_of!(RequestWithSurfaceBudget, prefix), 0);
         assert!(offset_of!(RequestWithSurfaceBudget, surface_max_bytes) >= size_of::<Request>());
+        assert_eq!(offset_of!(RequestWithControls, prefix), 0);
+        assert_eq!(
+            offset_of!(RequestWithControls, values),
+            size_of::<RequestWithSurfaceBudget>()
+        );
+        assert_eq!(size_of::<ControlValue>(), 16);
         assert_eq!(offset_of!(Request, size), 0);
         assert_eq!(offset_of!(Event, size), 0);
         assert_eq!(offset_of!(Sink, size), 0);
@@ -183,6 +262,16 @@ mod tests {
         assert_eq!(
             offset_of!(SinkWithPages, paged_surface),
             size_of::<SinkWithStyles>()
+        );
+        assert_eq!(offset_of!(SinkWithAudio, prefix), 0);
+        assert_eq!(
+            offset_of!(SinkWithAudio, audio_info),
+            size_of::<SinkWithPages>()
+        );
+        assert_eq!(offset_of!(SinkWithInteraction, prefix), 0);
+        assert_eq!(
+            offset_of!(SinkWithInteraction, interaction),
+            size_of::<SinkWithAudio>()
         );
         assert_eq!(size_of::<TextRun>(), 12);
     }

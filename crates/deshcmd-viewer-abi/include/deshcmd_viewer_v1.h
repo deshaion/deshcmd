@@ -7,13 +7,47 @@ extern "C" {
 #endif
 
 #define DV_ABI_MAJOR 1u
-#define DV_ABI_MINOR 3u
+#define DV_ABI_MINOR 5u
 #define DV_DOCUMENT_BLOCK_BYTES UINT64_C(32)
 #define DV_DOCUMENT UINT64_C(1)
 #define DV_SURFACE UINT64_C(2)
 #define DV_PAGED_SURFACE UINT64_C(4)
 #define DV_PAGE_METADATA_BYTES UINT64_C(8)
 #define DV_SHOW_PAGE UINT64_C(1)
+#define DV_AUDIO UINT64_C(8)
+#define DV_SEEK_AUDIO UINT64_C(2)
+#define DV_INTERACTION UINT64_C(16)
+#define DV_CONTROL_BYTES UINT64_C(64)
+#define DV_MAX_CONTROLS 64u
+#define DV_BUTTON 1u
+#define DV_TOGGLE 2u
+#define DV_SLIDER 3u
+#define DV_LABEL 4u
+#define DV_ROW 5u
+#define DV_MENU 6u
+#define DV_END_MENU 7u
+#define DV_TRANSPORT 8u
+#define DV_TIMELINE 9u
+#define DV_GAIN 10u
+#define DV_CLOCK 11u
+#define DV_ON_RESIZE 1u
+#define DV_ON_POINTER 2u
+#define DV_ON_SCROLL 4u
+#define DV_KEY_PAGE_UP 1u
+#define DV_KEY_PAGE_DOWN 2u
+#define DV_KEY_MINUS 3u
+#define DV_KEY_PLUS 4u
+#define DV_KEY_SPACE 5u
+#define DV_KEY_LEFT 6u
+#define DV_KEY_RIGHT 7u
+#define DV_KEY_UP 8u
+#define DV_KEY_DOWN 9u
+#define DV_POINTER_CLICK 4u
+#define DV_POINTER_DRAG 5u
+#define DV_POINTER_RELEASE 6u
+#define DV_SCROLL 7u
+#define DV_UI_TICK 8u
+#define DV_MAX_PCM_FRAMES 4096u
 /* Independent requests, including requests for different sessions, may overlap. */
 #define DV_CONCURRENT UINT64_C(1)
 
@@ -49,6 +83,21 @@ typedef struct {
     dv_request prefix;
     uint64_t surface_max_bytes;
 } dv_request_with_surface_budget;
+
+/* Optional v1.5 tail on PCM steps. The latest accepted toggle and slider
+ * values are borrowed for this call. count is at most DV_MAX_CONTROLS.
+ * UI events and audio decoding use separate sessions. Changing a setting
+ * replaces buffered audio with an absolute seek at the current position. */
+typedef struct {
+    uint64_t action;
+    int64_t value;
+} dv_control_value;
+
+typedef struct {
+    dv_request_with_surface_budget prefix;
+    const dv_control_value *values;
+    uint32_t count;
+} dv_request_with_controls;
 
 typedef struct {
     uint32_t size;
@@ -90,6 +139,52 @@ typedef struct {
                                 uint32_t page_count);
 } dv_sink_with_pages;
 
+/*
+ * Check size and negotiate DV_AUDIO before using the v1.4 tail.
+ * Prepare and prefetch emit audio_info only. Rate is 8000 to 192000 Hz,
+ * frames is the source duration (0 if unknown), and the optional UTF-8 title
+ * is at most 4096 bytes. The snapshot costs title.len + 16 budget bytes.
+ * After open, DV_ACTION / DV_SEEK_AUDIO decodes from the absolute source
+ * frame in value. DV_TICK continues from the end of the last batch.
+ * Each successful audio step emits exactly one PCM batch. The span is
+ * frame_count interleaved stereo pairs of native float in [-1, 1] at the
+ * advertised rate, costing 8 bytes per frame. end is 0 or 1, and an empty
+ * batch requires end=1. The host may supersede a call with an absolute seek.
+ */
+typedef struct {
+    dv_sink_with_pages prefix;
+    dv_status (*audio_info)(void *context, uint32_t rate, uint64_t frames,
+                            dv_span title);
+    dv_status (*pcm)(void *context, const float *stereo, uint32_t frame_count,
+                     uint32_t end);
+} dv_sink_with_audio;
+
+/*
+ * v1.5 interaction.v1 augments one negotiated base snapshot. Check size and
+ * request.views. Call interaction once, then up to DV_MAX_CONTROLS controls.
+ * flags = DV_ON_RESIZE | DV_ON_POINTER | DV_ON_SCROLL as needed. tick_ms
+ * is zero or 16..60000 (one DV_UI_TICK after display). zoom_milli is
+ * 100..4000, with 1000 fitting the viewport. Input and zoom apply to surfaces.
+ * Each declaration costs DV_CONTROL_BYTES plus label bytes (UTF-8, <=1024).
+ * Use unique nonzero action IDs >2 for buttons, toggles and sliders. A button
+ * emits DV_ACTION with value 1, toggles emit 0/1, sliders emit an integer in
+ * [min,max]. A button may have one unique DV_KEY_* shortcut (0 for none).
+ * DV_MENU contains buttons/toggles until DV_END_MENU. DV_ROW starts a new row.
+ * DV_TRANSPORT, DV_TIMELINE, DV_GAIN and DV_CLOCK bind to host audio services.
+ * All other fields must be zero when unused, enabled is 0 or 1.
+ * Pointer events carry image pixel x in action and y in value. DV_SCROLL
+ * carries signed vertical points in value. DV_RESIZE updates request bounds.
+ * Each UI step returns another complete interactive snapshot.
+ */
+typedef struct {
+    dv_sink_with_audio prefix;
+    dv_status (*interaction)(void *context, uint32_t flags, uint32_t tick_ms,
+                             uint32_t zoom_milli);
+    dv_status (*control)(void *context, uint32_t kind, uint64_t action,
+                         dv_span label, uint32_t enabled, int64_t value,
+                         int64_t min, int64_t max, uint32_t shortcut);
+} dv_sink_with_interaction;
+
 typedef struct {
     uint32_t size, major, minor;
     dv_span plugin_id;
@@ -126,7 +221,8 @@ typedef struct {
  * Borrow request, event, sink and callback contexts only during the call.
  * Invoke callbacks synchronously, on the calling thread. Each successful
  * render emits one or more UTF-8 blocks or a single tightly packed sRGB RGBA8
- * surface. Stop if a sink rejects data. Poll cancellation between chunks.
+ * surface, audio metadata snapshot, or PCM batch. Stop if a sink rejects
+ * data. Poll cancellation between chunks.
  * Failures discard any emitted output. No exceptions or panics may unwind
  * across the boundary. The library stays loaded until process exit.
  */

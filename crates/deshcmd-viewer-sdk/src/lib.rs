@@ -46,7 +46,7 @@ impl Failure {
     }
 }
 
-pub struct Request<'a>(&'a abi::Request, u64);
+pub struct Request<'a>(&'a abi::Request, u64, &'a [abi::ControlValue]);
 
 impl<'a> Request<'a> {
     unsafe fn read(ptr: *const abi::Request) -> Result<Self> {
@@ -62,7 +62,33 @@ impl<'a> Request<'a> {
         } else {
             prefix.max_bytes
         };
-        Ok(Self(prefix, surface_max_bytes))
+        let values = if prefix.size as usize >= size_of::<abi::RequestWithControls>() {
+            // SAFETY: The record size covers the controls tail.
+            let record = unsafe { &*ptr.cast::<abi::RequestWithControls>() };
+            if record.count == 0 {
+                &[][..]
+            } else {
+                if record.count > abi::MAX_CONTROLS
+                    || record.values.is_null()
+                    || !record.values.is_aligned()
+                {
+                    return Err(Failure::Error);
+                }
+                // SAFETY: The host supplies a live array of count pairs for the call.
+                unsafe { std::slice::from_raw_parts(record.values, record.count as usize) }
+            }
+        } else {
+            &[]
+        };
+        Ok(Self(prefix, surface_max_bytes, values))
+    }
+
+    /// Last accepted toggle or slider value on a PCM step.
+    pub fn control_value(&self, action: u64) -> Option<i64> {
+        self.2
+            .iter()
+            .find(|pair| pair.action == action)
+            .map(|pair| pair.value)
     }
 
     pub fn path(&self) -> Result<PathBuf> {
@@ -114,11 +140,67 @@ impl<'a> Request<'a> {
 
 pub use abi::TextRun;
 
-pub struct Output<'a>(
-    &'a abi::Sink,
-    Option<abi::StyledBlock>,
-    Option<abi::PagedSurface>,
-);
+/// A toolbar item. Layout and audio service items use action zero.
+pub struct Control<'a> {
+    pub kind: u32,
+    pub action: u64,
+    pub label: &'a str,
+    pub enabled: bool,
+    pub value: i64,
+    pub min: i64,
+    pub max: i64,
+    pub shortcut: u32,
+}
+
+impl<'a> Control<'a> {
+    pub fn new(kind: u32, action: u64, label: &'a str) -> Self {
+        Self {
+            kind,
+            action,
+            label,
+            enabled: true,
+            value: 0,
+            min: 0,
+            max: 0,
+            shortcut: 0,
+        }
+    }
+
+    pub fn button(action: u64, label: &'a str) -> Self {
+        Self::new(abi::BUTTON, action, label)
+    }
+
+    pub fn toggle(action: u64, label: &'a str, checked: bool) -> Self {
+        Self {
+            value: i64::from(checked),
+            ..Self::new(abi::TOGGLE, action, label)
+        }
+    }
+
+    pub fn slider(
+        action: u64,
+        label: &'a str,
+        value: i64,
+        range: std::ops::RangeInclusive<i64>,
+    ) -> Self {
+        Self {
+            value,
+            min: *range.start(),
+            max: *range.end(),
+            ..Self::new(abi::SLIDER, action, label)
+        }
+    }
+}
+
+pub struct Output<'a> {
+    prefix: &'a abi::Sink,
+    styled: Option<abi::StyledBlock>,
+    paged: Option<abi::PagedSurface>,
+    audio: Option<abi::AudioInfo>,
+    pcm: Option<abi::Pcm>,
+    interaction: Option<abi::Interaction>,
+    control: Option<abi::Control>,
+}
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,7 +229,67 @@ impl Output<'_> {
         } else {
             None
         };
-        Ok(Self(prefix, styled, paged))
+        let (audio, pcm) = if prefix.size as usize >= size_of::<abi::SinkWithAudio>() {
+            let tail = ptr.cast::<abi::SinkWithAudio>();
+            // SAFETY: Both callbacks are present in the advertised record.
+            unsafe {
+                (
+                    (&raw const (*tail).audio_info).read(),
+                    (&raw const (*tail).pcm).read(),
+                )
+            }
+        } else {
+            (None, None)
+        };
+        let (interaction, control) =
+            if prefix.size as usize >= size_of::<abi::SinkWithInteraction>() {
+                let tail = ptr.cast::<abi::SinkWithInteraction>();
+                // SAFETY: The advertised size includes both optional fields.
+                unsafe {
+                    (
+                        (&raw const (*tail).interaction).read(),
+                        (&raw const (*tail).control).read(),
+                    )
+                }
+            } else {
+                (None, None)
+            };
+        Ok(Self {
+            prefix,
+            styled,
+            paged,
+            audio,
+            pcm,
+            interaction,
+            control,
+        })
+    }
+
+    /// Begin a complete toolbar for a document, image or audio snapshot.
+    /// Use zero flags and tick delay for a static toolbar, 1000 for fit zoom.
+    pub fn interaction(&mut self, flags: u32, tick_ms: u32, zoom_milli: u32) -> Result<()> {
+        let send = self.interaction.ok_or(Failure::Unsupported)?;
+        // SAFETY: The host owns the callback context for this call.
+        Failure::from_status(unsafe { send(self.prefix.context, flags, tick_ms, zoom_milli) })
+    }
+
+    /// Send a borrowed control. Action IDs 0..=2 are reserved by the host.
+    pub fn control(&mut self, control: Control<'_>) -> Result<()> {
+        let send = self.control.ok_or(Failure::Unsupported)?;
+        // SAFETY: The callback borrows the UTF-8 label only during this call.
+        Failure::from_status(unsafe {
+            send(
+                self.prefix.context,
+                control.kind,
+                control.action,
+                abi::Span::new(control.label.as_bytes()),
+                u32::from(control.enabled),
+                control.value,
+                control.min,
+                control.max,
+                control.shortcut,
+            )
+        })
     }
 
     pub fn block(&mut self, kind: Block, text: &str) -> Result<()> {
@@ -158,14 +300,14 @@ impl Output<'_> {
     /// the optional callback receive the same text without styling.
     pub fn styled_block(&mut self, kind: Block, text: &str, runs: &[TextRun]) -> Result<()> {
         if let Some(send) = self
-            .1
+            .styled
             .filter(|_| kind == Block::ListLine || !runs.is_empty())
         {
             let count = u32::try_from(runs.len()).map_err(|_| Failure::Limit)?;
             // SAFETY: The callback borrows the text and runs only for this call.
             return Failure::from_status(unsafe {
                 send(
-                    self.0.context,
+                    self.prefix.context,
                     kind as u32,
                     abi::Span::new(text.as_bytes()),
                     runs.as_ptr(),
@@ -173,7 +315,7 @@ impl Output<'_> {
                 )
             });
         }
-        let send = self.0.block.ok_or(Failure::Unsupported)?;
+        let send = self.prefix.block.ok_or(Failure::Unsupported)?;
         let kind = if kind == Block::ListLine {
             Block::Paragraph
         } else {
@@ -181,7 +323,11 @@ impl Output<'_> {
         };
         // SAFETY: The callback and context are valid for this call. Text is borrowed.
         Failure::from_status(unsafe {
-            send(self.0.context, kind as u32, abi::Span::new(text.as_bytes()))
+            send(
+                self.prefix.context,
+                kind as u32,
+                abi::Span::new(text.as_bytes()),
+            )
         })
     }
 
@@ -194,12 +340,12 @@ impl Output<'_> {
         page: u32,
         page_count: u32,
     ) -> Result<()> {
-        let send = self.2.ok_or(Failure::Unsupported)?;
+        let send = self.paged.ok_or(Failure::Unsupported)?;
         let stride = width.checked_mul(4).ok_or(Failure::Limit)?;
         // SAFETY: The callback and context are valid for this call. Pixels are borrowed.
         Failure::from_status(unsafe {
             send(
-                self.0.context,
+                self.prefix.context,
                 width,
                 height,
                 stride,
@@ -210,11 +356,46 @@ impl Output<'_> {
         })
     }
 
+    /// Emit the audio snapshot. A frame count of zero means unknown duration.
+    pub fn audio_info(&mut self, rate: u32, frames: u64, title: &str) -> Result<()> {
+        let send = self.audio.ok_or(Failure::Unsupported)?;
+        // SAFETY: The callback borrows the title only during this call.
+        Failure::from_status(unsafe {
+            send(
+                self.prefix.context,
+                rate,
+                frames,
+                abi::Span::new(title.as_bytes()),
+            )
+        })
+    }
+
+    /// Emit one batch of stereo frames. An empty batch must mark end of stream.
+    pub fn pcm(&mut self, frames: &[[f32; 2]], end: bool) -> Result<()> {
+        let send = self.pcm.ok_or(Failure::Unsupported)?;
+        let count = u32::try_from(frames.len()).map_err(|_| Failure::Limit)?;
+        // SAFETY: The pointer addresses count pairs of contiguous native floats.
+        Failure::from_status(unsafe {
+            send(
+                self.prefix.context,
+                frames.as_ptr().cast(),
+                count,
+                u32::from(end),
+            )
+        })
+    }
+
     pub fn rgba(&mut self, width: u32, height: u32, stride: u32, rgba: &[u8]) -> Result<()> {
-        let send = self.0.surface.ok_or(Failure::Unsupported)?;
+        let send = self.prefix.surface.ok_or(Failure::Unsupported)?;
         // SAFETY: The callback and context are valid for this call. Pixels are borrowed.
         Failure::from_status(unsafe {
-            send(self.0.context, width, height, stride, abi::Span::new(rgba))
+            send(
+                self.prefix.context,
+                width,
+                height,
+                stride,
+                abi::Span::new(rgba),
+            )
         })
     }
 }
@@ -414,6 +595,23 @@ mod tests {
             ));
         }
         abi::OK
+    }
+
+    #[test]
+    fn older_sinks_decline_interaction_without_reading_the_tail() {
+        let sink = abi::Sink {
+            size: size_of::<abi::Sink>() as u32,
+            context: std::ptr::null_mut(),
+            block: None,
+            surface: None,
+        };
+        // SAFETY: Only the live prefix is advertised.
+        let mut output = unsafe { Output::read(&sink) }.unwrap();
+        assert_eq!(output.interaction(0, 0, 1000), Err(Failure::Unsupported));
+        assert_eq!(
+            output.control(Control::button(3, "Test")),
+            Err(Failure::Unsupported)
+        );
     }
 
     #[test]
