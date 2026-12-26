@@ -652,7 +652,11 @@ fn payload_bytes(payload: &Payload) -> usize {
             blocks.capacity() * size_of::<Block>()
                 + blocks
                     .iter()
-                    .map(|block| block.text.capacity())
+                    .map(|block| {
+                        block.text.capacity()
+                            + block.runs.capacity()
+                                * size_of::<deshcmd_viewer_host::native::TextRun>()
+                    })
                     .sum::<usize>()
         }
     }

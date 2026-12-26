@@ -3,7 +3,7 @@ use std::ffi::c_void;
 
 pub const SYMBOL: &[u8] = b"deshcmd_viewer_v1\0";
 pub const MAJOR: u32 = 1;
-pub const MINOR: u32 = 1;
+pub const MINOR: u32 = 2;
 pub const DOCUMENT_BLOCK_BYTES: u64 = 32;
 
 pub type Status = u32;
@@ -23,6 +23,12 @@ pub const PARAGRAPH: u32 = 1;
 pub const HEADING: u32 = 2;
 pub const CODE: u32 = 3;
 pub const LIST_ITEM: u32 = 4;
+/// A list item whose text includes its marker and indentation. Styled sink only.
+pub const LIST_LINE: u32 = 5;
+pub const EMPHASIS: u32 = 1;
+pub const STRONG: u32 = 2;
+pub const INLINE_CODE: u32 = 4;
+pub const STRIKETHROUGH: u32 = 8;
 pub const ACTION: u32 = 1;
 pub const RESIZE: u32 = 2;
 pub const TICK: u32 = 3;
@@ -88,6 +94,24 @@ pub struct Sink {
     pub surface: Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32, Span) -> Status>,
 }
 
+/// A styled range of UTF-8 bytes within a block.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextRun {
+    pub start: u32,
+    pub end: u32,
+    pub styles: u32,
+}
+
+pub type StyledBlock = unsafe extern "C" fn(*mut c_void, u32, Span, *const TextRun, u32) -> Status;
+
+/// Optional v1.2 tail for document.v1. Unstyled text still uses the baseline sink.
+#[repr(C)]
+pub struct SinkWithStyles {
+    pub prefix: Sink,
+    pub styled_block: Option<StyledBlock>,
+}
+
 pub type Render = unsafe extern "C" fn(*const Request, *const Sink) -> Status;
 pub type Open = unsafe extern "C" fn(*const Request, *mut *mut c_void) -> Status;
 pub type Step =
@@ -140,5 +164,8 @@ mod tests {
         assert_eq!(offset_of!(Request, size), 0);
         assert_eq!(offset_of!(Event, size), 0);
         assert_eq!(offset_of!(Sink, size), 0);
+        assert_eq!(offset_of!(SinkWithStyles, prefix), 0);
+        assert_eq!(offset_of!(SinkWithStyles, styled_block), size_of::<Sink>());
+        assert_eq!(size_of::<TextRun>(), 12);
     }
 }

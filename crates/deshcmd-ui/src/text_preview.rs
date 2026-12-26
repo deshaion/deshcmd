@@ -1,10 +1,13 @@
 use std::io;
+use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
 
 use deshcmd_engine::{Entry, TextPreviewReader, TextPreviewWindow, read_pool::Cancellation};
 use eframe::egui::{self, Color32, FontId, Id, Rect, Sense, TextEdit, Ui, pos2, vec2};
+use egui::text::{LayoutJob, LayoutSection};
 
 use crate::{child, loading::spinner_ready, theme::*};
 
@@ -51,13 +54,32 @@ pub(crate) fn show_document(
     id: Id,
     blocks: &[deshcmd_viewer_host::native::Block],
 ) -> Id {
-    use deshcmd_viewer_host::native::BlockKind;
+    let (job, lists) = document_layout(ui, blocks);
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let mut layouter = |ui: &Ui, _: &dyn egui::TextBuffer, width: f32| {
+        layout_document(ui, &job, &lists, width, body.size)
+    };
+    // The immutable text buffer lets TextEdit provide contiguous selection across blocks.
+    show_selectable_text(ui, id, &job.text, body.clone(), false, &mut layouter)
+}
+
+struct ListLayout {
+    bytes: Range<usize>,
+    prefix_end: usize,
+}
+
+fn document_layout(
+    ui: &Ui,
+    blocks: &[deshcmd_viewer_host::native::Block],
+) -> (LayoutJob, Vec<ListLayout>) {
+    use deshcmd_viewer_host::native::{BlockKind, EMPHASIS, INLINE_CODE, STRIKETHROUGH, STRONG};
     use egui::TextStyle;
 
     let body = TextStyle::Body.resolve(ui.style());
     let heading = TextStyle::Heading.resolve(ui.style());
     let monospace = TextStyle::Monospace.resolve(ui.style());
-    let mut job = egui::text::LayoutJob::default();
+    let mut job = LayoutJob::default();
+    let mut lists = Vec::new();
     let format = |font_id| egui::TextFormat {
         font_id,
         color: TEXT,
@@ -65,23 +87,155 @@ pub(crate) fn show_document(
     };
     for (index, block) in blocks.iter().enumerate() {
         if index > 0 {
-            job.append("\n", 0., format(body.clone()));
+            job.append(
+                block_separator(&blocks[index - 1].kind, &block.kind),
+                0.,
+                format(body.clone()),
+            );
         }
         let font = match block.kind {
             BlockKind::Heading => heading.clone(),
             BlockKind::Code => monospace.clone(),
-            BlockKind::Paragraph | BlockKind::ListItem => body.clone(),
+            BlockKind::Paragraph | BlockKind::ListItem | BlockKind::ListLine => body.clone(),
         };
+        let block_start = job.text.len();
         if block.kind == BlockKind::ListItem {
             job.append("• ", 0., format(font.clone()));
         }
-        job.append(&block.text, 0., format(font));
+        let mut start = 0;
+        for run in &block.runs {
+            let range = run.start as usize..run.end as usize;
+            if start < range.start {
+                job.append(&block.text[start..range.start], 0., format(font.clone()));
+            }
+            let mut styled = format(font.clone());
+            styled.italics = run.styles & EMPHASIS != 0;
+            if run.styles & INLINE_CODE != 0 {
+                styled.font_id = monospace.clone();
+                styled.background = LINE;
+            }
+            if run.styles & STRONG != 0 {
+                strong_text_format(&mut styled);
+                styled.color = ui.visuals().strong_text_color();
+            }
+            if run.styles & STRIKETHROUGH != 0 {
+                styled.strikethrough = egui::Stroke::new(1., styled.color);
+            }
+            start = range.end;
+            job.append(&block.text[range], 0., styled);
+        }
+        if start < block.text.len() {
+            job.append(&block.text[start..], 0., format(font));
+        }
+        if matches!(block.kind, BlockKind::ListItem | BlockKind::ListLine) {
+            let text = &job.text[block_start..];
+            if let Some((marker, item)) = text.trim_start_matches(' ').split_once(' ')
+                && !marker.contains(['\n', '\r', '\t'])
+                && !item.is_empty()
+            {
+                lists.push(ListLayout {
+                    bytes: block_start..job.text.len(),
+                    prefix_end: job.text.len() - item.trim_start_matches(' ').len(),
+                });
+            }
+        }
     }
     job.keep_trailing_whitespace = true;
-    let mut layouter = |ui: &Ui, _: &dyn egui::TextBuffer, _: f32| {
-        ui.fonts_mut(|fonts| fonts.layout_job(job.clone()))
+    (job, lists)
+}
+
+fn layout_document(
+    ui: &Ui,
+    job: &LayoutJob,
+    lists: &[ListLayout],
+    width: f32,
+    min_item_width: f32,
+) -> Arc<egui::Galley> {
+    let mut layout = job.clone();
+    layout.wrap.max_width = width;
+    if lists.is_empty() {
+        return ui.fonts_mut(|fonts| fonts.layout_job(layout));
+    }
+
+    let pixels_per_point = ui.ctx().pixels_per_point();
+    ui.fonts_mut(|fonts| {
+        let mut galleys = Vec::new();
+        let mut start = 0;
+        for list in lists {
+            if start < list.bytes.start {
+                // Galley::concat accounts for one newline between its children.
+                galleys.push(fonts.layout_job(layout_slice(
+                    job,
+                    start..list.bytes.start - 1,
+                    width,
+                )));
+            }
+            let prefix = layout_slice(job, list.bytes.start..list.prefix_end, f32::INFINITY);
+            let indent = fonts
+                .layout_job(prefix)
+                .size()
+                .x
+                .min((width - min_item_width).max(0.));
+            let mut item = layout_slice(job, list.bytes.clone(), width - indent);
+            // Reserve width for the indent on every row, then hang the marker
+            // to the left of that inset on the first row only.
+            item.sections[0].leading_space = -indent;
+            let mut galley = fonts.layout_job(item);
+            if indent > 0. {
+                for row in &mut Arc::make_mut(&mut galley).rows {
+                    row.pos.x += indent;
+                }
+            }
+            galleys.push(galley);
+            start = list.bytes.end + 1;
+        }
+        if start <= job.text.len() {
+            galleys.push(fonts.layout_job(layout_slice(job, start..job.text.len(), width)));
+        }
+        Arc::new(egui::Galley::concat(
+            Arc::new(layout),
+            &galleys,
+            pixels_per_point,
+        ))
+    })
+}
+
+fn layout_slice(job: &LayoutJob, bytes: Range<usize>, width: f32) -> LayoutJob {
+    let mut slice = LayoutJob {
+        text: job.text[bytes.clone()].into(),
+        keep_trailing_whitespace: job.keep_trailing_whitespace,
+        ..Default::default()
     };
-    show_selectable_text(ui, id, &job.text, body, false, &mut layouter)
+    slice.wrap.max_width = width;
+    let start = job
+        .sections
+        .partition_point(|section| section.byte_range.end.0 <= bytes.start);
+    for section in &job.sections[start..] {
+        let range = &section.byte_range;
+        if range.start.0 >= bytes.end {
+            break;
+        }
+        let start = range.start.0.saturating_sub(bytes.start);
+        let end = range.end.0.min(bytes.end) - bytes.start;
+        slice.sections.push(LayoutSection {
+            leading_space: 0.,
+            byte_range: start.into()..end.into(),
+            format: section.format.clone(),
+        });
+    }
+    slice
+}
+
+fn block_separator(
+    before: &deshcmd_viewer_host::native::BlockKind,
+    after: &deshcmd_viewer_host::native::BlockKind,
+) -> &'static str {
+    use deshcmd_viewer_host::native::BlockKind::{ListItem, ListLine};
+    if matches!(before, ListItem | ListLine) && matches!(after, ListItem | ListLine) {
+        "\n"
+    } else {
+        "\n\n"
+    }
 }
 
 type TextLayouter<'a> =

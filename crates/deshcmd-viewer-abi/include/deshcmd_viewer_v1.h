@@ -7,7 +7,7 @@ extern "C" {
 #endif
 
 #define DV_ABI_MAJOR 1u
-#define DV_ABI_MINOR 1u
+#define DV_ABI_MINOR 2u
 #define DV_DOCUMENT_BLOCK_BYTES UINT64_C(32)
 #define DV_DOCUMENT UINT64_C(1)
 #define DV_SURFACE UINT64_C(2)
@@ -18,6 +18,9 @@ typedef uint32_t dv_status;
 enum { DV_OK, DV_SKIP, DV_UNSUPPORTED, DV_CANCELLED, DV_LIMIT, DV_ERROR };
 enum { DV_UNIX_PATH = 1, DV_WINDOWS_PATH };
 enum { DV_PARAGRAPH = 1, DV_HEADING, DV_CODE, DV_LIST_ITEM };
+/* Styled sink only. The text already includes the list marker and indentation. */
+enum { DV_LIST_LINE = 5 };
+enum { DV_EMPHASIS = 1, DV_STRONG = 2, DV_INLINE_CODE = 4, DV_STRIKETHROUGH = 8 };
 enum { DV_ACTION = 1, DV_RESIZE, DV_TICK };
 
 typedef struct {
@@ -58,6 +61,18 @@ typedef struct {
     dv_status (*surface)(void *context, uint32_t width, uint32_t height,
                         uint32_t stride, dv_span rgba);
 } dv_sink;
+
+/* Ranges are nonempty, sorted, disjoint, and fall on UTF-8 boundaries. */
+typedef struct {
+    uint32_t start, end, styles;
+} dv_text_run;
+
+/* Check size before reading this tail. Each run costs 12 budget bytes. */
+typedef struct {
+    dv_sink prefix;
+    dv_status (*styled_block)(void *context, uint32_t kind, dv_span utf8,
+                              const dv_text_run *runs, uint32_t run_count);
+} dv_sink_with_styles;
 
 typedef struct {
     uint32_t size, major, minor;

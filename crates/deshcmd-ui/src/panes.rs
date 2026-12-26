@@ -1921,7 +1921,7 @@ fn show_preview(
                     entry.size,
                 ));
                 return Some(
-                    egui::ScrollArea::both()
+                    egui::ScrollArea::vertical()
                         .id_salt(id)
                         .auto_shrink([false, false])
                         .show(&mut ui, |ui| {

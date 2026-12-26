@@ -401,7 +401,6 @@ mod tests {
         app.start_plugin_scan(&ctx, vec![plugins.clone()]);
         app.engine
             .dispatch(Command::Select(Side::Left, file.clone(), Select::Focus));
-        app.apply(Action::ToggleQuick(Side::Left), &ctx);
         let mut frame = eframe::Frame::_new_kittest();
         let mut draw = |app: &mut App, events| {
             let mut output = ctx.run_ui(
@@ -421,6 +420,15 @@ mod tests {
             output.textures_delta.clear();
             output.shapes
         };
+        let f3 = egui::Event::Key {
+            key: egui::Key::F3,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(&mut app, vec![f3.clone()]);
+        assert_eq!(app.interface.quick, Some(Side::Left));
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.plugins.catalog.packages.is_empty() {
             assert!(!frame_contains(
@@ -510,6 +518,11 @@ mod tests {
                 .is_some_and(|text| text.contains("Sample plugin document"))
         );
 
+        draw(&mut app, vec![f3.clone()]);
+        assert!(app.interface.quick.is_none());
+        draw(&mut app, vec![f3]);
+        assert_eq!(app.interface.quick, Some(Side::Left));
+
         let modified = fs::metadata(&file).unwrap().modified().unwrap();
         fs::write(&file, "Edited plugin document").unwrap();
         fs::File::options()
@@ -529,10 +542,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
 
+        // Use a new file revision here. The same-size, same-mtime rewrite
+        // above exercises plugin refresh independently of built-in caching.
+        fs::write(&file, "# Source fallback text").unwrap();
+        app.apply(Action::Command(Command::Refresh), &ctx);
         save_approval(&mut app, false);
-        assert!(!frame_contains(
-            &draw(&mut app, Vec::new()),
-            "Quick View example"
-        ));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let shapes = draw(&mut app, Vec::new());
+            assert!(!frame_contains(&shapes, "Quick View example"));
+            if frame_contains(&shapes, "# Source fallback text") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "source fallback did not render");
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }

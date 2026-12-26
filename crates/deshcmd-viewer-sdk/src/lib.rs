@@ -112,24 +112,69 @@ impl<'a> Request<'a> {
     }
 }
 
-pub struct Output<'a>(&'a abi::Sink);
+pub use abi::TextRun;
+
+pub struct Output<'a>(&'a abi::Sink, Option<abi::StyledBlock>);
 
 #[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Block {
     Paragraph = abi::PARAGRAPH,
     Heading = abi::HEADING,
     Code = abi::CODE,
     ListItem = abi::LIST_ITEM,
+    /// The text includes the list marker and indentation.
+    ListLine = abi::LIST_LINE,
 }
 
 impl Output<'_> {
+    unsafe fn read(ptr: *const abi::Sink) -> Result<Self> {
+        // SAFETY: The host provides a live record with an advertised byte size.
+        let prefix = unsafe { record(ptr)? };
+        let styled = if prefix.size as usize >= size_of::<abi::SinkWithStyles>() {
+            // SAFETY: The advertised size includes the optional callback.
+            unsafe { (&raw const (*ptr.cast::<abi::SinkWithStyles>()).styled_block).read() }
+        } else {
+            None
+        };
+        Ok(Self(prefix, styled))
+    }
+
     pub fn block(&mut self, kind: Block, text: &str) -> Result<()> {
+        self.styled_block(kind, text, &[])
+    }
+
+    /// Emit a block with sorted, disjoint UTF-8 byte ranges. Hosts without
+    /// the optional callback receive the same text without styling.
+    pub fn styled_block(&mut self, kind: Block, text: &str, runs: &[TextRun]) -> Result<()> {
+        if let Some(send) = self
+            .1
+            .filter(|_| kind == Block::ListLine || !runs.is_empty())
+        {
+            let count = u32::try_from(runs.len()).map_err(|_| Failure::Limit)?;
+            // SAFETY: The callback borrows the text and runs only for this call.
+            return Failure::from_status(unsafe {
+                send(
+                    self.0.context,
+                    kind as u32,
+                    abi::Span::new(text.as_bytes()),
+                    runs.as_ptr(),
+                    count,
+                )
+            });
+        }
         let send = self.0.block.ok_or(Failure::Unsupported)?;
+        let kind = if kind == Block::ListLine {
+            Block::Paragraph
+        } else {
+            kind
+        };
         // SAFETY: The callback and context are valid for this call. Text is borrowed.
         Failure::from_status(unsafe {
             send(self.0.context, kind as u32, abi::Span::new(text.as_bytes()))
         })
     }
+
     pub fn rgba(&mut self, width: u32, height: u32, stride: u32, rgba: &[u8]) -> Result<()> {
         let send = self.0.surface.ok_or(Failure::Unsupported)?;
         // SAFETY: The callback and context are valid for this call. Pixels are borrowed.
@@ -244,7 +289,7 @@ unsafe extern "C" fn render<V: Viewer, const PREFETCH: bool>(
 ) -> u32 {
     boundary(|| {
         // SAFETY: ABI supplies the records for the duration of the call.
-        let (request, mut output) = unsafe { (Request::read(request)?, Output(record(sink)?)) };
+        let (request, mut output) = unsafe { (Request::read(request)?, Output::read(sink)?) };
         if request.cancelled() {
             return Err(Failure::Cancelled);
         }
@@ -283,13 +328,8 @@ unsafe extern "C" fn step(
 ) -> u32 {
     boundary(|| {
         // SAFETY: Host supplies valid records and exclusive access to its session.
-        let (request, event, mut output) = unsafe {
-            (
-                Request::read(request)?,
-                record(event)?,
-                Output(record(sink)?),
-            )
-        };
+        let (request, event, mut output) =
+            unsafe { (Request::read(request)?, record(event)?, Output::read(sink)?) };
         if request.cancelled() {
             return Err(Failure::Cancelled);
         }
@@ -307,4 +347,82 @@ unsafe extern "C" fn close(handle: *mut c_void) {
         }
         Ok(())
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Received = Option<(u32, Vec<u8>, Vec<TextRun>)>;
+
+    unsafe extern "C" fn receive_block(ctx: *mut c_void, kind: u32, text: abi::Span) -> u32 {
+        // SAFETY: The test passes a live capture and the SDK supplies a live span.
+        unsafe {
+            *ctx.cast::<Received>() = Some((kind, bytes(text).unwrap().into(), Vec::new()));
+        }
+        abi::OK
+    }
+
+    unsafe extern "C" fn receive_styled_block(
+        ctx: *mut c_void,
+        kind: u32,
+        text: abi::Span,
+        runs: *const TextRun,
+        count: u32,
+    ) -> u32 {
+        // SAFETY: The test passes a live capture and the SDK supplies valid spans.
+        unsafe {
+            *ctx.cast::<Received>() = Some((
+                kind,
+                bytes(text).unwrap().into(),
+                std::slice::from_raw_parts(runs, count as usize).into(),
+            ));
+        }
+        abi::OK
+    }
+
+    #[test]
+    fn list_line_uses_styled_sink_only_when_its_tail_is_advertised() {
+        let text = "• café";
+        let runs = [TextRun {
+            start: 4,
+            end: 9,
+            styles: abi::STRONG,
+        }];
+        let mut received: Received = None;
+        let baseline = abi::Sink {
+            size: size_of::<abi::Sink>() as u32,
+            context: (&raw mut received).cast(),
+            block: Some(receive_block),
+            surface: None,
+        };
+        let mut extended = abi::SinkWithStyles {
+            prefix: baseline,
+            styled_block: Some(receive_styled_block),
+        };
+        let emit = |sink| {
+            // SAFETY: Both test records are live and their advertised sizes fit.
+            unsafe { Output::read(sink) }
+                .unwrap()
+                .styled_block(Block::ListLine, text, &runs)
+                .unwrap();
+        };
+
+        emit(&baseline);
+        let plain = Some((abi::PARAGRAPH, text.as_bytes().into(), Vec::new()));
+        assert_eq!(received.take(), plain);
+        emit((&raw const extended).cast());
+        assert_eq!(received.take(), plain);
+
+        extended.prefix.size = size_of::<abi::SinkWithStyles>() as u32;
+        emit((&raw const extended).cast());
+        assert_eq!(
+            received.take(),
+            Some((abi::LIST_LINE, text.as_bytes().into(), runs.into()))
+        );
+
+        extended.styled_block = None;
+        emit((&raw const extended).cast());
+        assert_eq!(received, plain);
+    }
 }

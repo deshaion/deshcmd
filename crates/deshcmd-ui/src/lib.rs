@@ -1424,6 +1424,14 @@ impl App {
             }
         }
         if editing {
+            if let Some(source) = self.interface.quick
+                && self
+                    .preview_text_id()
+                    .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+                && (just(Key::F3) || exact(egui::Modifiers::CTRL, Key::Q))
+            {
+                actions.push(Action::ToggleQuick(source));
+            }
             return;
         }
 

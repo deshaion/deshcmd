@@ -404,6 +404,7 @@ fn plugin_entry() -> Entry {
 fn document(text: &str) -> Snapshot {
     Snapshot::Document(vec![Block {
         kind: deshcmd_viewer_host::native::BlockKind::Paragraph,
+        runs: Vec::new(),
         text: text.into(),
     }])
 }

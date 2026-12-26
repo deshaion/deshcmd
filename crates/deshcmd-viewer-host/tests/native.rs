@@ -116,6 +116,7 @@ fn opens_independently_built_cdylib_and_validates_calls() {
         viewer.prepare(&request),
         Ok(Snapshot::Document(vec![Block {
             kind: BlockKind::Heading,
+            runs: Vec::new(),
             text: "résumé.md".into(),
         }]))
     );
@@ -123,6 +124,7 @@ fn opens_independently_built_cdylib_and_validates_calls() {
         viewer.prefetch(&request),
         Ok(Snapshot::Document(vec![Block {
             kind: BlockKind::Paragraph,
+            runs: Vec::new(),
             text: "warmed".into(),
         }]))
     );
@@ -164,6 +166,7 @@ fn opens_independently_built_cdylib_and_validates_calls() {
             session.step(&request, ViewerEvent::Action { id: 1, value: 42 }),
             Ok(Snapshot::Document(vec![Block {
                 kind: BlockKind::Paragraph,
+                runs: Vec::new(),
                 text: "42".into()
             }]))
         );

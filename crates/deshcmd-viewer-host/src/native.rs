@@ -1,6 +1,7 @@
 //! Worker-side loading and validation for explicitly approved native viewers.
 use crate::{Package, Prefetch, read_package};
 use deshcmd_viewer_abi as abi;
+pub use deshcmd_viewer_abi::{EMPHASIS, INLINE_CODE, STRIKETHROUGH, STRONG, TextRun};
 use libloading::Library;
 use std::{
     collections::HashMap,
@@ -47,12 +48,14 @@ pub enum BlockKind {
     Heading,
     Code,
     ListItem,
+    ListLine,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Block {
     pub kind: BlockKind,
     pub text: String,
+    pub runs: Vec<TextRun>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -264,7 +267,7 @@ impl NativeViewer {
     fn render(
         &self,
         request: &PreviewRequest<'_>,
-        call: impl FnOnce(*const abi::Request, &abi::Sink) -> u32,
+        call: impl FnOnce(*const abi::Request, *const abi::Sink) -> u32,
     ) -> Result<Snapshot, PreviewError> {
         let _lock = self.lock()?;
         let raw = RawRequest::new(request, self.calls.views)?;
@@ -276,16 +279,19 @@ impl NativeViewer {
             snapshot: None,
             failure: None,
         };
-        let sink = abi::Sink {
-            size: size_of::<abi::Sink>() as u32,
-            context: ptr::from_mut(&mut output).cast(),
-            block: Some(block),
-            surface: Some(surface),
+        let sink = abi::SinkWithStyles {
+            prefix: abi::Sink {
+                size: size_of::<abi::SinkWithStyles>() as u32,
+                context: ptr::from_mut(&mut output).cast(),
+                block: Some(block),
+                surface: Some(surface),
+            },
+            styled_block: Some(styled_block),
         };
         let code = {
             let record = raw.record();
             // Preserve the full record provenance for optional suffix readers.
-            call((&raw const record).cast(), &sink)
+            call((&raw const record).cast(), (&raw const sink).cast())
         };
         let result = match output.failure {
             Some(error) => Err(error),
@@ -604,11 +610,37 @@ unsafe fn span<'a>(bytes: abi::Span) -> &'a [u8] {
 }
 
 unsafe extern "C" fn block(context: *mut c_void, tag: u32, bytes: abi::Span) -> u32 {
+    // SAFETY: Same context and span as write_block, with no runs.
+    unsafe { write_block(context, tag, bytes, ptr::null(), 0, false) }
+}
+
+unsafe extern "C" fn styled_block(
+    context: *mut c_void,
+    tag: u32,
+    bytes: abi::Span,
+    runs: *const TextRun,
+    count: u32,
+) -> u32 {
+    // SAFETY: The ABI supplies the live context and borrowed spans.
+    unsafe { write_block(context, tag, bytes, runs, count, true) }
+}
+
+unsafe fn write_block(
+    context: *mut c_void,
+    tag: u32,
+    bytes: abi::Span,
+    runs: *const TextRun,
+    count: u32,
+    styled: bool,
+) -> u32 {
     // SAFETY: The host supplies this context for sequential callbacks during render.
     let output = unsafe { &mut *context.cast::<Output>() };
     let supported = output.views & abi::DOCUMENT != 0;
     output.write(
-        bytes.len.saturating_add(abi::DOCUMENT_BLOCK_BYTES),
+        bytes
+            .len
+            .saturating_add(abi::DOCUMENT_BLOCK_BYTES)
+            .saturating_add(u64::from(count) * size_of::<TextRun>() as u64),
         true,
         |snapshot| {
             let kind = match tag {
@@ -616,6 +648,7 @@ unsafe extern "C" fn block(context: *mut c_void, tag: u32, bytes: abi::Span) -> 
                 abi::HEADING => BlockKind::Heading,
                 abi::CODE => BlockKind::Code,
                 abi::LIST_ITEM => BlockKind::ListItem,
+                abi::LIST_LINE if styled => BlockKind::ListLine,
                 _ => return Err(PreviewError::InvalidOutput),
             };
             if !supported || (bytes.len != 0 && bytes.data.is_null()) {
@@ -632,9 +665,32 @@ unsafe extern "C" fn block(context: *mut c_void, tag: u32, bytes: abi::Span) -> 
             // SAFETY: The byte span passed size and null checks.
             let text = std::str::from_utf8(unsafe { span(bytes) })
                 .map_err(|_| PreviewError::InvalidOutput)?;
+            let runs = if count == 0 {
+                &[]
+            } else {
+                if runs.is_null() || !runs.is_aligned() {
+                    return Err(PreviewError::InvalidOutput);
+                }
+                // SAFETY: The budget bounds count and the ABI requires live aligned runs.
+                unsafe { std::slice::from_raw_parts(runs, count as usize) }
+            };
+            let mut end = 0;
+            for run in runs {
+                if run.start < end
+                    || run.start >= run.end
+                    || !text.is_char_boundary(run.start as usize)
+                    || !text.is_char_boundary(run.end as usize)
+                    || run.styles == 0
+                    || run.styles & !(EMPHASIS | STRONG | INLINE_CODE | STRIKETHROUGH) != 0
+                {
+                    return Err(PreviewError::InvalidOutput);
+                }
+                end = run.end;
+            }
             blocks.push(Block {
                 kind,
                 text: text.to_owned(),
+                runs: runs.to_vec(),
             });
             Ok(())
         },
@@ -682,6 +738,70 @@ mod tests {
 
     unsafe extern "C" fn prepare(_: *const abi::Request, _: *const abi::Sink) -> u32 {
         abi::SKIP
+    }
+
+    #[test]
+    fn validates_styled_ranges_and_charges_their_bytes() {
+        let text = "aéz";
+        let cost = text.len() as u64 + abi::DOCUMENT_BLOCK_BYTES + 2 * size_of::<TextRun>() as u64;
+        let valid = [
+            TextRun {
+                start: 0,
+                end: 1,
+                styles: STRONG,
+            },
+            TextRun {
+                start: 1,
+                end: 3,
+                styles: EMPHASIS | INLINE_CODE,
+            },
+        ];
+        let validate = |runs: &[TextRun], budget| {
+            let mut output = Output {
+                remaining: budget,
+                document_remaining: budget,
+                views: abi::DOCUMENT,
+                dimensions: (1, 1),
+                snapshot: None,
+                failure: None,
+            };
+            // SAFETY: The context, text and run storage are valid during the callback.
+            unsafe {
+                styled_block(
+                    ptr::from_mut(&mut output).cast(),
+                    abi::PARAGRAPH,
+                    abi::Span::new(text.as_bytes()),
+                    runs.as_ptr(),
+                    runs.len() as u32,
+                )
+            };
+            output.failure
+        };
+        assert_eq!(validate(&valid, cost), None);
+        assert_eq!(validate(&valid, cost - 1), Some(PreviewError::Limit));
+        for bad in [
+            TextRun {
+                start: 0,
+                ..valid[1]
+            },
+            TextRun {
+                start: 2,
+                ..valid[1]
+            },
+            TextRun {
+                end: 100,
+                ..valid[1]
+            },
+            TextRun {
+                styles: u32::MAX,
+                ..valid[1]
+            },
+        ] {
+            assert_eq!(
+                validate(&[valid[0], bad], cost),
+                Some(PreviewError::InvalidOutput)
+            );
+        }
     }
 
     #[test]
