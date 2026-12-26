@@ -46,9 +46,25 @@ impl Failure {
     }
 }
 
-pub struct Request<'a>(&'a abi::Request);
+pub struct Request<'a>(&'a abi::Request, u64);
 
-impl Request<'_> {
+impl<'a> Request<'a> {
+    unsafe fn read(ptr: *const abi::Request) -> Result<Self> {
+        // SAFETY: The host supplies a live record with an advertised byte size.
+        let prefix = unsafe { record(ptr)? };
+        let surface_max_bytes = if prefix.size as usize
+            >= size_of::<abi::RequestWithSurfaceBudget>()
+        {
+            // SAFETY: A sufficiently large record exposes the v1.1 tail.
+            unsafe {
+                (&raw const (*ptr.cast::<abi::RequestWithSurfaceBudget>()).surface_max_bytes).read()
+            }
+        } else {
+            prefix.max_bytes
+        };
+        Ok(Self(prefix, surface_max_bytes))
+    }
+
     pub fn path(&self) -> Result<PathBuf> {
         // SAFETY: The host keeps path storage alive for the call.
         let bytes = unsafe { bytes(self.0.path)? };
@@ -84,8 +100,12 @@ impl Request<'_> {
     pub fn scale_milli(&self) -> u32 {
         self.0.scale_milli
     }
+    /// Budget for document text plus DOCUMENT_BLOCK_BYTES per block when documents are available.
     pub fn max_bytes(&self) -> u64 {
         self.0.max_bytes
+    }
+    pub fn surface_max_bytes(&self) -> u64 {
+        self.1
     }
     pub fn views(&self) -> u64 {
         self.0.views
@@ -224,7 +244,7 @@ unsafe extern "C" fn render<V: Viewer, const PREFETCH: bool>(
 ) -> u32 {
     boundary(|| {
         // SAFETY: ABI supplies the records for the duration of the call.
-        let (request, mut output) = unsafe { (Request(record(request)?), Output(record(sink)?)) };
+        let (request, mut output) = unsafe { (Request::read(request)?, Output(record(sink)?)) };
         if request.cancelled() {
             return Err(Failure::Cancelled);
         }
@@ -242,7 +262,7 @@ unsafe extern "C" fn open<V: Viewer>(
 ) -> u32 {
     boundary(|| {
         // SAFETY: The request and output slot are live for this call.
-        let request = Request(unsafe { record(request)? });
+        let request = unsafe { Request::read(request)? };
         if handle.is_null() {
             return Err(Failure::Error);
         }
@@ -265,7 +285,7 @@ unsafe extern "C" fn step(
         // SAFETY: Host supplies valid records and exclusive access to its session.
         let (request, event, mut output) = unsafe {
             (
-                Request(record(request)?),
+                Request::read(request)?,
                 record(event)?,
                 Output(record(sink)?),
             )

@@ -1,2 +1,5 @@
 /target/
 docs/quick-viewer-plugins.md
+/viewer-plugins/markdown/
+/viewer-plugins/pdf/
+/viewer-plugins/media/

@@ -15,11 +15,13 @@ use std::{
     },
 };
 
+const MAX_DOCUMENT_BYTES: u64 = 512 * 1024;
 const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
 const MAX_BLOCKS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
+    Cancelled,
     ApprovalChanged,
     RestartRequired,
     LibraryAlias,
@@ -115,12 +117,36 @@ impl NativeViewer {
     /// location. A fingerprint records approval and cannot provide isolation.
     /// Call on a worker because hashing and library initialization can block.
     pub unsafe fn load(package: &Package, approved_fingerprint: &str) -> Result<Self, LoadError> {
+        // SAFETY: This convenience entry point has the same trust requirements.
+        unsafe { Self::load_cancellable(package, approved_fingerprint, &|| false) }
+    }
+
+    /// Check cancellation before starting native initialization.
+    ///
+    /// # Safety
+    /// The caller must meet the same trust requirements as [Self::load].
+    /// Initialization already in progress cannot be interrupted.
+    pub unsafe fn load_cancellable(
+        package: &Package,
+        approved_fingerprint: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, LoadError> {
+        let check_cancelled = || {
+            if cancelled() {
+                Err(LoadError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
+
         if package.fingerprint != approved_fingerprint
             || package.directory.canonicalize().ok().as_ref() != Some(&package.directory)
         {
             return Err(LoadError::ApprovalChanged);
         }
         let current = read_package(&package.directory).map_err(|e| LoadError::Io(e.to_string()))?;
+        check_cancelled()?;
         if current.fingerprint != approved_fingerprint || current.library != package.library {
             return Err(LoadError::ApprovalChanged);
         }
@@ -128,8 +154,10 @@ impl NativeViewer {
             .get_or_init(Mutex::default)
             .lock()
             .map_err(|_| LoadError::Library("library registry unavailable".into()))?;
+        check_cancelled()?;
         if !libraries.contains_key(&current.library) {
             super::dependencies::validate(&current.library)?;
+            check_cancelled()?;
             // SAFETY: The caller explicitly authorizes this native package.
             let (library, identity) = unsafe { open_library(&current.library) }
                 .map_err(|e| LoadError::Library(e.to_string()))?;
@@ -196,7 +224,8 @@ impl NativeViewer {
         let raw = RawRequest::new(request, self.calls.views)?;
         let mut handle = ptr::null_mut();
         // SAFETY: Request and writable output slot are live through the call.
-        let code = unsafe { open(&raw.record(), &mut handle) };
+        let record = raw.record();
+        let code = unsafe { open((&raw const record).cast(), &mut handle) };
         let handle = NonNull::new(handle);
         let handle = match (status(code), handle) {
             (Ok(()), Some(handle)) => handle,
@@ -235,12 +264,13 @@ impl NativeViewer {
     fn render(
         &self,
         request: &PreviewRequest<'_>,
-        call: impl FnOnce(&abi::Request, &abi::Sink) -> u32,
+        call: impl FnOnce(*const abi::Request, &abi::Sink) -> u32,
     ) -> Result<Snapshot, PreviewError> {
         let _lock = self.lock()?;
         let raw = RawRequest::new(request, self.calls.views)?;
         let mut output = Output {
             remaining: raw.budget,
+            document_remaining: raw.document_budget(),
             views: self.calls.views,
             dimensions: (request.width, request.height),
             snapshot: None,
@@ -252,7 +282,11 @@ impl NativeViewer {
             block: Some(block),
             surface: Some(surface),
         };
-        let code = call(&raw.record(), &sink);
+        let code = {
+            let record = raw.record();
+            // Preserve the full record provenance for optional suffix readers.
+            call((&raw const record).cast(), &sink)
+        };
         let result = match output.failure {
             Some(error) => Err(error),
             None if cancelled(request) => Err(PreviewError::Cancelled),
@@ -472,19 +506,31 @@ impl<'a> RawRequest<'a> {
         })
     }
 
-    fn record(&self) -> abi::Request {
-        abi::Request {
-            size: size_of::<abi::Request>() as u32,
+    fn document_budget(&self) -> u64 {
+        self.budget.min(MAX_DOCUMENT_BYTES)
+    }
+
+    fn record(&self) -> abi::RequestWithSurfaceBudget {
+        let prefix = abi::Request {
+            size: size_of::<abi::RequestWithSurfaceBudget>() as u32,
             path_kind: self.path_kind,
             path: abi::Span::new(&self.path),
             revision: self.request.revision,
             width: self.request.width,
             height: self.request.height,
             scale_milli: self.request.scale_milli,
-            max_bytes: self.budget,
+            max_bytes: if self.views & abi::DOCUMENT != 0 {
+                self.document_budget()
+            } else {
+                self.budget
+            },
             views: self.views,
             context: ptr::from_ref(self.request).cast_mut().cast(),
             is_cancelled: Some(check_cancelled),
+        };
+        abi::RequestWithSurfaceBudget {
+            prefix,
+            surface_max_bytes: self.budget,
         }
     }
 }
@@ -506,6 +552,7 @@ unsafe extern "C" fn check_cancelled(context: *mut c_void) -> u32 {
 
 struct Output {
     remaining: u64,
+    document_remaining: u64,
     views: u64,
     dimensions: (u32, u32),
     snapshot: Option<Snapshot>,
@@ -516,12 +563,13 @@ impl Output {
     fn write(
         &mut self,
         cost: u64,
+        document: bool,
         emit: impl FnOnce(&mut Option<Snapshot>) -> Result<(), PreviewError>,
     ) -> u32 {
         if self.failure.is_some() {
             return abi::ERROR;
         }
-        let result = if cost > self.remaining {
+        let result = if cost > self.remaining || document && cost > self.document_remaining {
             Err(PreviewError::Limit)
         } else {
             guarded(|| emit(&mut self.snapshot)).unwrap_or(Err(PreviewError::InvalidOutput))
@@ -529,6 +577,9 @@ impl Output {
         match result {
             Ok(()) => {
                 self.remaining -= cost;
+                if document {
+                    self.document_remaining -= cost;
+                }
                 abi::OK
             }
             Err(error) => {
@@ -557,7 +608,8 @@ unsafe extern "C" fn block(context: *mut c_void, tag: u32, bytes: abi::Span) -> 
     let output = unsafe { &mut *context.cast::<Output>() };
     let supported = output.views & abi::DOCUMENT != 0;
     output.write(
-        bytes.len.saturating_add(size_of::<Block>() as u64),
+        bytes.len.saturating_add(abi::DOCUMENT_BLOCK_BYTES),
+        true,
         |snapshot| {
             let kind = match tag {
                 abi::PARAGRAPH => BlockKind::Paragraph,
@@ -600,7 +652,7 @@ unsafe extern "C" fn surface(
     let output = unsafe { &mut *context.cast::<Output>() };
     let supported = output.views & abi::SURFACE != 0;
     let (max_width, max_height) = output.dimensions;
-    output.write(bytes.len, |snapshot| {
+    output.write(bytes.len, false, |snapshot| {
         if !supported
             || snapshot.is_some()
             || width == 0

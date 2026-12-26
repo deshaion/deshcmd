@@ -36,19 +36,65 @@ impl TextPreviewStyle {
     }
 }
 
-pub(crate) fn show_text(
-    ui: &mut Ui,
-    id: Id,
-    mut text: &str,
-    font: FontId,
-    visible_only: bool,
-) -> Id {
+pub(crate) fn show_text(ui: &mut Ui, id: Id, text: &str, font: FontId, visible_only: bool) -> Id {
     let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
         let mut job =
             egui::text::LayoutJob::simple(text.as_str().into(), font.clone(), TEXT, f32::INFINITY);
         job.keep_trailing_whitespace = true;
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
+    show_selectable_text(ui, id, text, font.clone(), visible_only, &mut layouter)
+}
+
+pub(crate) fn show_document(
+    ui: &mut Ui,
+    id: Id,
+    blocks: &[deshcmd_viewer_host::native::Block],
+) -> Id {
+    use deshcmd_viewer_host::native::BlockKind;
+    use egui::TextStyle;
+
+    let body = TextStyle::Body.resolve(ui.style());
+    let heading = TextStyle::Heading.resolve(ui.style());
+    let monospace = TextStyle::Monospace.resolve(ui.style());
+    let mut job = egui::text::LayoutJob::default();
+    let format = |font_id| egui::TextFormat {
+        font_id,
+        color: TEXT,
+        ..Default::default()
+    };
+    for (index, block) in blocks.iter().enumerate() {
+        if index > 0 {
+            job.append("\n", 0., format(body.clone()));
+        }
+        let font = match block.kind {
+            BlockKind::Heading => heading.clone(),
+            BlockKind::Code => monospace.clone(),
+            BlockKind::Paragraph | BlockKind::ListItem => body.clone(),
+        };
+        if block.kind == BlockKind::ListItem {
+            job.append("• ", 0., format(font.clone()));
+        }
+        job.append(&block.text, 0., format(font));
+    }
+    job.keep_trailing_whitespace = true;
+    let mut layouter = |ui: &Ui, _: &dyn egui::TextBuffer, _: f32| {
+        ui.fonts_mut(|fonts| fonts.layout_job(job.clone()))
+    };
+    show_selectable_text(ui, id, &job.text, body, false, &mut layouter)
+}
+
+type TextLayouter<'a> =
+    dyn FnMut(&Ui, &dyn egui::TextBuffer, f32) -> std::sync::Arc<egui::Galley> + 'a;
+
+fn show_selectable_text(
+    ui: &mut Ui,
+    id: Id,
+    mut text: &str,
+    font: FontId,
+    visible_only: bool,
+    layouter: &mut TextLayouter<'_>,
+) -> Id {
     let previous_selection =
         TextEdit::load_state(ui.ctx(), id).and_then(|state| state.cursor.char_range());
     ui.visuals_mut().selection.bg_fill = SELECTION_BG;
@@ -56,7 +102,7 @@ pub(crate) fn show_text(
     let mut output = TextEdit::multiline(&mut text)
         .id(id)
         .font(font.clone())
-        .layouter(&mut layouter)
+        .layouter(layouter)
         .frame(egui::Frame::NONE)
         .margin(0)
         .desired_rows(1)

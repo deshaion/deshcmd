@@ -7,7 +7,8 @@ extern "C" {
 #endif
 
 #define DV_ABI_MAJOR 1u
-#define DV_ABI_MINOR 0u
+#define DV_ABI_MINOR 1u
+#define DV_DOCUMENT_BLOCK_BYTES UINT64_C(32)
 #define DV_DOCUMENT UINT64_C(1)
 #define DV_SURFACE UINT64_C(2)
 /* Independent requests, including requests for different sessions, may overlap. */
@@ -31,10 +32,17 @@ typedef struct {
     dv_span path;
     uint64_t revision;
     uint32_t width, height, scale_milli;
+    /* Includes DV_DOCUMENT_BLOCK_BYTES per block when DV_DOCUMENT is available. */
     uint64_t max_bytes, views;
     void *context;
     uint32_t (*is_cancelled)(void *context);
 } dv_request;
+
+/* When size includes this tail, surfaces may use its separate budget. */
+typedef struct {
+    dv_request prefix;
+    uint64_t surface_max_bytes;
+} dv_request_with_surface_budget;
 
 typedef struct {
     uint32_t size;

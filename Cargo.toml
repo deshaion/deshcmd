@@ -1,5 +1,6 @@
 [workspace]
 members = ["apps/deshcmd-desktop", "crates/deshcmd-engine", "crates/deshcmd-ui", "crates/deshcmd-viewer-host", "crates/deshcmd-viewer-abi", "crates/deshcmd-viewer-sdk"]
+exclude = ["viewer-plugins/markdown", "viewer-plugins/pdf", "viewer-plugins/media"]
 resolver = "3"
 
 [workspace.package]

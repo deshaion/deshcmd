@@ -25,6 +25,14 @@ impl Viewer for Fixture {
             5 => {
                 if request.cancelled() { Err(Failure::Cancelled) } else { Err(Failure::Error) }
             }
+            6 | 7 => {
+                if request.max_bytes() != 512 * 1024 || request.surface_max_bytes() != 1024 * 1024 {
+                    return Err(Failure::Error);
+                }
+                let size = request.max_bytes() - abi::DOCUMENT_BLOCK_BYTES;
+                let size = size + u64::from(request.revision() == 7);
+                out.block(Block::Paragraph, &"x".repeat(size as usize))
+            }
             _ => {
                 let path = request.path()?;
                 let name = path.file_name().ok_or(Failure::Error)?;

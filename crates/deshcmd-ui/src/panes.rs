@@ -1874,7 +1874,11 @@ fn show_preview(
             actions.push(Action::Tool(source, Tool::Statistics));
         }
     } else {
+        if let Some(notice) = previews.focus_notice() {
+            ui.label(label(notice, 12., SUB));
+        }
         let preview_started = previews.focus_started();
+        let plugin_generation = previews.focus_plugin_generation();
         match previews.get(entry, QUICK_PIXELS) {
             Some(CachedPreview::Image(texture, size)) => {
                 let bounds = ui.available_size() - vec2(4., 10.);
@@ -1905,6 +1909,24 @@ fn show_preview(
                     egui::ScrollArea::both()
                         .auto_shrink([false, false])
                         .show(&mut ui, |ui| show_text(ui, id, text, font, false))
+                        .inner,
+                );
+            }
+            Some(CachedPreview::Document(blocks)) => {
+                let id = ui.scope_id().with((
+                    "plugin-document",
+                    plugin_generation,
+                    &entry.path,
+                    entry.modified,
+                    entry.size,
+                ));
+                return Some(
+                    egui::ScrollArea::both()
+                        .id_salt(id)
+                        .auto_shrink([false, false])
+                        .show(&mut ui, |ui| {
+                            crate::text_preview::show_document(ui, id, blocks)
+                        })
                         .inner,
                 );
             }

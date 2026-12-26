@@ -468,7 +468,10 @@ impl App {
         self.interface.show_bottom_bar = preferences.show_bottom_bar;
         self.interface.alternate_columns = preferences.alternate_columns;
         self.interface.text_preview_style = preferences.text_preview_style;
-        self.plugins.preferences.clone_from(&preferences.plugins);
+        if self.plugins.preferences != preferences.plugins {
+            self.plugins.preferences.clone_from(&preferences.plugins);
+            self.previews.set_providers(self.plugins.providers());
+        }
         ctx.set_zoom_factor(zoom_factor(preferences.zoom));
         if self.interface.ui_font != preferences.ui_font {
             self.interface.ui_font = preferences.ui_font;

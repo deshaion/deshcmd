@@ -70,6 +70,18 @@ fn opens_independently_built_cdylib_and_validates_calls() {
         Err(LoadError::ApprovalChanged)
     ));
     let package = scan();
+    let checks = Cell::new(0);
+    // SAFETY: The approved test fixture is trusted. Cancel at the final checkpoint.
+    assert!(matches!(
+        unsafe {
+            NativeViewer::load_cancellable(&package, &package.fingerprint, &|| {
+                checks.set(checks.get() + 1);
+                checks.get() == 4
+            })
+        },
+        Err(LoadError::Cancelled)
+    ));
+    assert_eq!(checks.get(), 4);
     // SAFETY: Same fixture, with the current fingerprint explicitly approved.
     let viewer = unsafe { NativeViewer::load(&package, &package.fingerprint) }.unwrap();
     // SAFETY: Loading the same approved package must reuse its one-shot query.
@@ -158,6 +170,15 @@ fn opens_independently_built_cdylib_and_validates_calls() {
         assert!(!file.exists());
     }
     assert_eq!(fs::read(&file).unwrap(), b"closed");
+
+    request.max_bytes = 1024 * 1024;
+    request.revision = 6;
+    assert!(
+        matches!(viewer.prepare(&request), Ok(Snapshot::Document(blocks))
+        if blocks[0].text.len() == 512 * 1024 - 32)
+    );
+    request.revision = 7;
+    assert_eq!(viewer.prepare(&request), Err(PreviewError::Limit));
 
     request.revision = 1;
     assert_eq!(viewer.prepare(&request), Err(PreviewError::InvalidOutput));

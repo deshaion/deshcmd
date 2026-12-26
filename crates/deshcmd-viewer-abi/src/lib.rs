@@ -3,7 +3,8 @@ use std::ffi::c_void;
 
 pub const SYMBOL: &[u8] = b"deshcmd_viewer_v1\0";
 pub const MAJOR: u32 = 1;
-pub const MINOR: u32 = 0;
+pub const MINOR: u32 = 1;
+pub const DOCUMENT_BLOCK_BYTES: u64 = 32;
 
 pub type Status = u32;
 pub const OK: Status = 0;
@@ -60,6 +61,13 @@ pub struct Request {
     pub views: u64,
     pub context: *mut c_void,
     pub is_cancelled: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
+}
+
+/// Optional v1.1 tail. Check the prefix size before reading the surface budget.
+#[repr(C)]
+pub struct RequestWithSurfaceBudget {
+    pub prefix: Request,
+    pub surface_max_bytes: u64,
 }
 
 #[repr(C)]
@@ -127,6 +135,8 @@ mod tests {
         assert_eq!(offset_of!(Prefix, header), 0);
         assert_eq!(offset_of!(Table, prefix), 0);
         assert_eq!(offset_of!(Table, prefetch), size_of::<Prefix>());
+        assert_eq!(offset_of!(RequestWithSurfaceBudget, prefix), 0);
+        assert!(offset_of!(RequestWithSurfaceBudget, surface_max_bytes) >= size_of::<Request>());
         assert_eq!(offset_of!(Request, size), 0);
         assert_eq!(offset_of!(Event, size), 0);
         assert_eq!(offset_of!(Sink, size), 0);

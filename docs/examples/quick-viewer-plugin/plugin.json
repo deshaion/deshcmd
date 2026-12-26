@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "org.deshcmd.example",
+  "version": "0.1.0",
+  "abi_major": 1,
+  "libraries": {
+    "x86_64-unknown-linux-gnu": "libquick_viewer_example.so",
+    "aarch64-unknown-linux-gnu": "libquick_viewer_example.so",
+    "x86_64-apple-darwin": "libquick_viewer_example.dylib",
+    "aarch64-apple-darwin": "libquick_viewer_example.dylib",
+    "x86_64-pc-windows-msvc": "quick_viewer_example.dll",
+    "aarch64-pc-windows-msvc": "quick_viewer_example.dll"
+  },
+  "extensions": ["qvdemo"],
+  "views": ["document.v1"],
+  "prefetch": "nearby"
+}

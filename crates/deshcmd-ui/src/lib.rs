@@ -402,6 +402,9 @@ impl App {
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::Command(command) => {
+                if matches!(command, Command::Refresh) {
+                    self.previews.refresh_plugins();
+                }
                 if let Command::Step(side, ..) | Command::Find(side, ..) = command {
                     self.interface.focus_scroll = Some(side);
                     ctx.request_repaint();
@@ -1998,8 +2001,12 @@ fn verification_status(progress: &engine::Progress, state: JobState) -> Option<S
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.engine.poll();
-        self.plugins
-            .poll(self.preferences.as_mut().map(|draft| &mut draft.plugins));
+        if self
+            .plugins
+            .poll(self.preferences.as_mut().map(|draft| &mut draft.plugins))
+        {
+            self.previews.set_providers(self.plugins.providers());
+        }
         if let Some(side) = self.engine.take_revealed_preview() {
             self.interface.quick = Some(side);
         }

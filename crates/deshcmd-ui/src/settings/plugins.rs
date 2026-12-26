@@ -1,12 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+
+use crate::previews::plugins::Provider;
 
 use deshcmd_viewer_host::{Catalog, Package};
 use eframe::egui::{self, Ui};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PluginPreferences {
     approvals: BTreeMap<String, String>,
     preferred: BTreeMap<String, String>,
@@ -46,7 +48,7 @@ impl Plugins {
         }
     }
 
-    pub(crate) fn poll(&mut self, mut draft: Option<&mut PluginPreferences>) {
+    pub(crate) fn poll(&mut self, mut draft: Option<&mut PluginPreferences>) -> bool {
         if let Some(scan) = &self.scan {
             match scan.try_recv() {
                 Ok(catalog) => {
@@ -59,6 +61,7 @@ impl Plugins {
                     }
                     self.catalog = catalog;
                     self.scan = None;
+                    return true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.error = Some("Plugin scan stopped before completing.".into());
@@ -67,6 +70,31 @@ impl Plugins {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
+        false
+    }
+
+    pub(crate) fn providers(&self) -> HashMap<String, Arc<Provider>> {
+        let mut loaded_by_location = HashMap::new();
+        self.preferences
+            .candidates(&self.catalog)
+            .into_iter()
+            .filter_map(|(extension, options)| {
+                let (key, package) = match (
+                    self.preferences.preferred.get(&extension),
+                    options.as_slice(),
+                ) {
+                    (Some(preferred), _) => options.iter().find(|(key, _)| key == preferred)?,
+                    (None, [only]) => only,
+                    _ => return None,
+                };
+                let provider = loaded_by_location.entry(key.clone()).or_insert_with(|| {
+                    // SAFETY: candidates filters by explicit saved approval for both
+                    // the canonical package location and its fingerprint.
+                    Arc::new(unsafe { Provider::native((*package).clone()) })
+                });
+                Some((extension, Arc::clone(provider)))
+            })
+            .collect()
     }
 
     pub(crate) fn show(&mut self, ui: &mut Ui, draft: &mut PluginPreferences) {
@@ -154,23 +182,28 @@ impl PluginPreferences {
     }
 }
 
-fn show_choices(ui: &mut Ui, catalog: &Catalog, draft: &mut PluginPreferences) {
-    let mut extensions: BTreeMap<_, Vec<_>> = draft
-        .preferred
-        .keys()
-        .cloned()
-        .map(|extension| (extension, Vec::new()))
-        .collect();
-    for package in &catalog.packages {
-        let key = package.location_key();
-        if draft.enabled(package, &key) {
-            for extension in &package.extensions {
-                extensions
-                    .entry(extension.clone())
-                    .or_default()
-                    .push((key.clone(), package));
+impl PluginPreferences {
+    fn candidates<'a>(&self, catalog: &'a Catalog) -> BTreeMap<String, Vec<(String, &'a Package)>> {
+        let mut extensions = BTreeMap::<_, Vec<_>>::new();
+        for package in &catalog.packages {
+            let key = package.location_key();
+            if self.enabled(package, &key) {
+                for extension in &package.extensions {
+                    extensions
+                        .entry(extension.clone())
+                        .or_default()
+                        .push((key.clone(), package));
+                }
             }
         }
+        extensions
+    }
+}
+
+fn show_choices(ui: &mut Ui, catalog: &Catalog, draft: &mut PluginPreferences) {
+    let mut extensions = draft.candidates(catalog);
+    for extension in draft.preferred.keys() {
+        extensions.entry(extension.clone()).or_default();
     }
     for (extension, options) in extensions {
         let previous = draft.preferred.get(&extension).cloned();
@@ -279,6 +312,227 @@ mod tests {
         assert!(crate::tests::frame_contains(
             &output.shapes,
             "Preferred viewer unavailable"
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn documented_example_renders_after_approval_and_disappears_on_disable() {
+        use crate::{
+            Action, App,
+            tests::{TestDesktop, frame_contains, settle},
+        };
+        use deshcmd_engine::{Command, Select, Side};
+        use eframe::App as _;
+        use std::{
+            fs,
+            path::Path,
+            process::Command as Process,
+            time::{Duration, Instant},
+        };
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let build = root.join("build");
+        fs::create_dir_all(build.join("src")).unwrap();
+        let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deshcmd-viewer-sdk");
+        let manifest = include_str!("../../../../docs/examples/quick-viewer-plugin/Cargo.toml")
+            .replace(
+                "\"../../../crates/deshcmd-viewer-sdk\"",
+                &serde_json::to_string(&sdk).unwrap(),
+            );
+        fs::write(build.join("Cargo.toml"), manifest).unwrap();
+        fs::write(
+            build.join("src/lib.rs"),
+            include_str!("../../../../docs/examples/quick-viewer-plugin/src/lib.rs"),
+        )
+        .unwrap();
+        let output = Process::new(env!("CARGO"))
+            .args([
+                "build",
+                "--offline",
+                "--target",
+                deshcmd_viewer_host::TARGET,
+            ])
+            .arg("--target-dir")
+            .arg(build.join("target"))
+            .current_dir(&build)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let plugins = root.join("plugins");
+        let package_dir = plugins.join("org.deshcmd.example");
+        fs::create_dir_all(&package_dir).unwrap();
+        let binary = "libquick_viewer_example.so";
+        fs::copy(
+            build
+                .join("target")
+                .join(deshcmd_viewer_host::TARGET)
+                .join("debug")
+                .join(binary),
+            package_dir.join(binary),
+        )
+        .unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../docs/examples/quick-viewer-plugin/plugin.json"
+        ))
+        .unwrap();
+        manifest["libraries"][deshcmd_viewer_host::TARGET] = binary.into();
+        fs::write(package_dir.join("plugin.json"), manifest.to_string()).unwrap();
+        let file = root.join("sample.qvdemo");
+        fs::write(&file, "Sample plugin document").unwrap();
+
+        let ctx = egui::Context::default();
+        let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+        let desktop = TestDesktop::default();
+        let clipboard = desktop.state.clone();
+        let mut app = App::new(
+            &creation,
+            Box::new(desktop),
+            root.clone(),
+            [root.clone(), root],
+            true,
+        );
+        settle(&mut app);
+        app.start_plugin_scan(&ctx, vec![plugins.clone()]);
+        app.engine
+            .dispatch(Command::Select(Side::Left, file.clone(), Select::Focus));
+        app.apply(Action::ToggleQuick(Side::Left), &ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |app: &mut App, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.logic(&ctx, &mut frame);
+                    app.ui(ui, &mut frame);
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.plugins.catalog.packages.is_empty() {
+            assert!(!frame_contains(
+                &draw(&mut app, Vec::new()),
+                "Quick View example"
+            ));
+            assert!(Instant::now() < deadline, "plugin scan did not complete");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let package = app.plugins.catalog.packages[0].clone();
+        let save_approval = |app: &mut App, enabled| {
+            app.open_settings(&ctx);
+            let mut draft = app.preferences.take().unwrap();
+            draft
+                .plugins
+                .set_enabled(&package, package.location_key(), enabled);
+            app.save_settings(&draft, &ctx).unwrap();
+        };
+        save_approval(&mut app, true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let position = loop {
+            let shapes = draw(&mut app, Vec::new());
+            if frame_contains(&shapes, "Quick View example") {
+                let bounds = shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text)
+                            if text.galley.text().contains("Sample plugin document") =>
+                        {
+                            Some(text.pos + egui::vec2(10., 6.))
+                        }
+                        _ => None,
+                    })
+                    .expect("example document contents");
+                break bounds;
+            }
+            assert!(Instant::now() < deadline, "example did not render");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let shortcut = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+        };
+        draw(
+            &mut app,
+            vec![egui::Event::PointerMoved(position), button(true)],
+        );
+        draw(&mut app, vec![button(false)]);
+        draw(&mut app, vec![shortcut(egui::Key::A)]);
+        draw(&mut app, vec![shortcut(egui::Key::C)]);
+        assert!(
+            clipboard
+                .borrow()
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Sample plugin document"))
+        );
+        let generation = app.previews.focus_plugin_generation();
+        clipboard.borrow_mut().text = None;
+        app.start_plugin_scan(&ctx, vec![plugins]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.plugins.scan.is_some() {
+            assert!(frame_contains(
+                &draw(&mut app, Vec::new()),
+                "Quick View example"
+            ));
+            assert!(Instant::now() < deadline, "rescan did not complete");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(app.previews.focus_plugin_generation(), generation);
+        draw(&mut app, vec![shortcut(egui::Key::C)]);
+        assert!(
+            clipboard
+                .borrow()
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Sample plugin document"))
+        );
+
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        fs::write(&file, "Edited plugin document").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        app.apply(Action::Command(Command::Refresh), &ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let shapes = draw(&mut app, Vec::new());
+            if frame_contains(&shapes, "Edited plugin document") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "refresh kept the stale document");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        save_approval(&mut app, false);
+        assert!(!frame_contains(
+            &draw(&mut app, Vec::new()),
+            "Quick View example"
         ));
     }
 }

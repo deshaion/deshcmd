@@ -32,7 +32,7 @@ pub fn plugin_roots(executable: &Path, launch_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
-#[derive(Debug, Deserialize, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Prefetch {
     #[default]
@@ -54,7 +54,7 @@ struct Manifest {
 }
 
 /// Metadata only. A discovered package has no implicit permission to execute.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Package {
     pub id: String,
     pub version: String,
