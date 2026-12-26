@@ -932,6 +932,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "deshcmd-viewer-host"
+version = "0.2.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
