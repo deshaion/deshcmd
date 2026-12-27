@@ -1,5 +1,14 @@
 use super::*;
 
+#[test]
+fn stored_text_style_without_wrap_preserves_the_font_and_size() {
+    let style: TextPreviewStyle =
+        serde_json::from_str(r#"{"font":"UbuntuLight","size":23}"#).unwrap();
+    assert_eq!(style.font, UiFont::UbuntuLight);
+    assert_eq!(style.size, 23);
+    assert!(!style.wrap);
+}
+
 fn entry(path: PathBuf, size: u64) -> Entry {
     Entry {
         path,
@@ -20,6 +29,15 @@ fn entry(path: PathBuf, size: u64) -> Entry {
 }
 
 fn draw(view: &mut LargeTextView, ctx: &egui::Context, events: Vec<egui::Event>) -> Rect {
+    draw_with_style(view, ctx, TextPreviewStyle::default(), events).0
+}
+
+fn draw_with_style(
+    view: &mut LargeTextView,
+    ctx: &egui::Context,
+    style: TextPreviewStyle,
+    events: Vec<egui::Event>,
+) -> (Rect, egui::FullOutput) {
     let mut rect = Rect::NOTHING;
     let mut output = ctx.run_ui(
         egui::RawInput {
@@ -30,12 +48,12 @@ fn draw(view: &mut LargeTextView, ctx: &egui::Context, events: Vec<egui::Event>)
         |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 rect = ui.available_rect_before_wrap();
-                view.show(ui, TextPreviewStyle::default().font_id());
+                view.show(ui, style);
             });
         },
     );
     output.textures_delta.clear();
-    rect
+    (rect, output)
 }
 
 fn render_until(
@@ -120,6 +138,51 @@ fn missing_file_switches_preview_to_a_read_error() {
     render_until(&mut view, &ctx, |view| view.failed);
     assert!(view.window.is_none());
     draw(&mut view, &ctx, Vec::new());
+}
+
+#[test]
+fn large_text_wrap_scrolls_within_a_long_line_and_keeps_its_text() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().join("log.txt");
+    let line = "Café résumé ".repeat(125);
+    let log = format!("{line}\n").repeat(200);
+    std::fs::write(&path, &log).unwrap();
+    let ctx = egui::Context::default();
+    let mut view = LargeTextView::new(&entry(path, log.len() as u64), ctx.clone(), None);
+    render_until(&mut view, &ctx, |view| view.window.is_some());
+    let style = TextPreviewStyle {
+        wrap: true,
+        ..Default::default()
+    };
+    let (rect, output) = draw_with_style(&mut view, &ctx, style, Vec::new());
+    let (start, from, end, to) = view.displayed_text.unwrap();
+    assert_eq!((start, from, end), (0, 0, 0));
+    assert!(to < line.len());
+    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) => {
+            text.galley.text() == &line[..to] && text.galley.rows.len() > 1
+        }
+        _ => false,
+    }));
+    draw_with_style(
+        &mut view,
+        &ctx,
+        style,
+        vec![
+            egui::Event::PointerMoved(rect.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                delta: vec2(0., -90.),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(view.offset, 0);
+    assert!(view.wrapped_row > 0);
+    let (_, from, _, _) = view.displayed_text.unwrap();
+    assert!(from > 0 && line.is_char_boundary(from));
 }
 
 #[test]

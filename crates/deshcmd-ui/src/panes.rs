@@ -16,7 +16,7 @@ use crate::loading::{pending_since, spinner_ready};
 use crate::open_with;
 use crate::path_completion::PathCompletion;
 use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews};
-use crate::text_preview::{LargeTextView, TextPreviewStyle, show_text};
+use crate::text_preview::{FONT_SIZE_RANGE, LargeTextView, TextPreviewStyle, show_text};
 use crate::{Action, child, path_label, theme::*};
 
 // Tabs, navigation, and room for the details header and one row.
@@ -46,6 +46,7 @@ pub(crate) struct PanelUi {
     active_tab_in_strip: Option<(usize, u64, String, f32)>,
     large_text: Option<LargeTextView>,
     pub(crate) preview_text_id: Option<Id>,
+    pub(crate) preview_header_ids: Option<[Id; 2]>,
     preview_page: Option<(u64, u64, Range<usize>)>,
     folder_sizes: FolderSizes,
     listing_pending: Option<((u64, u64), Instant)>,
@@ -66,7 +67,7 @@ pub(crate) struct PaneScreen<'a> {
     pub custom_commands: &'a [engine::CustomCommand],
     pub reveal_cursor: bool,
     pub pending_jobs: &'a [&'a engine::Job],
-    pub preview: Option<(Option<&'a Entry>, TextPreviewStyle)>,
+    pub preview: Option<(Option<&'a Entry>, &'a mut TextPreviewStyle)>,
     pub history_preview: Option<engine::HistoryPreview<'a>>,
 }
 
@@ -194,18 +195,12 @@ impl PanelUi {
             if self.editing_path {
                 self.path_completion.clear();
             }
-            self.preview_text_id = show_preview(
-                root,
-                rect,
-                side,
-                selection,
-                previews,
-                &mut self.large_text,
-                actions,
-            );
+            self.preview_text_id =
+                show_preview(root, rect, side, selection, previews, self, actions);
             return;
         }
         self.preview_text_id = None;
+        self.preview_header_ids = None;
         self.large_text = None;
         self.folder_sizes.update(root.ctx(), tab);
         let display_path = tab.location().display_path();
@@ -1877,16 +1872,16 @@ fn show_preview(
     root: &mut Ui,
     rect: Rect,
     side: Side,
-    (entry, style): (Option<&Entry>, TextPreviewStyle),
+    (entry, style): (Option<&Entry>, &mut TextPreviewStyle),
     previews: &mut Previews,
-    large_text: &mut Option<LargeTextView>,
+    pane: &mut PanelUi,
     actions: &mut Vec<Action>,
 ) -> Option<Id> {
     let source = side.other();
-    if large_text.as_ref().is_some_and(|view| {
+    if pane.large_text.as_ref().is_some_and(|view| {
         entry.is_none_or(|entry| entry.archive.is_some() || !view.matches(entry))
     }) {
-        *large_text = None;
+        pane.large_text = None;
     }
     let mut ui = child(
         root,
@@ -1894,11 +1889,35 @@ fn show_preview(
         rect.shrink2(vec2(13., 9.)),
         Layout::top_down(Align::Min),
     );
+    let preview = entry
+        .filter(|entry| !entry.is_dir())
+        .and_then(|entry| previews.quick_preview(entry));
+    pane.preview_header_ids = None;
     ui.horizontal(|ui| {
         ui.label(label("Quick View", 14., TEXT).strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if icon_button(ui, Icon::Close, "Close Quick View", true).clicked() {
                 actions.push(Action::ToggleQuick(source));
+            }
+            if matches!(preview, Some(CachedPreview::Text(_))) {
+                let wrap = icon_toggle(ui, Icon::Wrap, "Wrap text", style.wrap);
+                if wrap.clicked() {
+                    style.wrap = !style.wrap;
+                    ui.ctx().request_repaint();
+                }
+                wrap.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::CheckBox, true, style.wrap, "Wrap text")
+                });
+                let size = ui
+                    .add(
+                        egui::DragValue::new(&mut style.size)
+                            .range(FONT_SIZE_RANGE)
+                            .min_size(vec2(36., 0.))
+                            .update_while_editing(false),
+                    )
+                    .on_hover_text("Text size (pt) · Click to type or drag to adjust");
+                let size = size.labelled_by(ui.label(label("Aa", 13., SUB)).id);
+                pane.preview_header_ids = Some([wrap.id, size.id]);
             }
         });
     });
@@ -1908,11 +1927,6 @@ fn show_preview(
         return None;
     };
     ui.label(label(&entry.name, 17., TEXT).strong());
-    let preview = if entry.is_dir() {
-        None
-    } else {
-        previews.quick_preview(entry)
-    };
     let details = if entry.is_dir() {
         entry.attributes.clone()
     } else {
@@ -1949,25 +1963,23 @@ fn show_preview(
             Some(CachedPreview::Text(_))
                 if entry.archive.is_none() && entry.size > engine::TEXT_PREVIEW_BYTES =>
             {
-                let view = large_text.get_or_insert_with(|| {
+                let view = pane.large_text.get_or_insert_with(|| {
                     LargeTextView::new(
                         entry,
                         ui.ctx().clone(),
                         previews.take_focus_completed_load(),
                     )
                 });
-                let font = style.font_id();
-                return view.show(&mut ui, font);
+                return view.show(&mut ui, *style);
             }
             Some(CachedPreview::Text(text)) => {
                 let id = ui
                     .scope_id()
                     .with((&entry.path, entry.modified, entry.size));
-                let font = style.font_id();
                 return Some(
-                    egui::ScrollArea::both()
-                        .auto_shrink([false, false])
-                        .show(&mut ui, |ui| show_text(ui, id, text, font, false))
+                    style
+                        .scroll_area(true)
+                        .show(&mut ui, |ui| show_text(ui, id, text, *style, false))
                         .inner,
                 );
             }

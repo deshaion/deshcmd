@@ -1220,9 +1220,13 @@ impl App {
         ctx.memory(|memory| {
             Side::ALL.into_iter().any(|side| {
                 memory.has_focus(panes::filter_id(side)) || memory.has_focus(panes::path_id(side))
-            }) || self
-                .preview_text_id()
-                .is_some_and(|id| memory.has_focus(id))
+            }) || self.interface.quick.is_some_and(|source| {
+                let pane = &self.interface.panes[source.other().index()];
+                pane.preview_text_id.is_some_and(|id| memory.has_focus(id))
+                    || pane
+                        .preview_header_ids
+                        .is_some_and(|ids| ids.into_iter().any(|id| memory.has_focus(id)))
+            })
         })
     }
 
@@ -1378,6 +1382,16 @@ impl App {
             return;
         }
         if ctx.input(|input| input.key_pressed(Key::Escape)) {
+            if self
+                .interface
+                .quick
+                .and_then(|source| self.interface.panes[source.other().index()].preview_header_ids)
+                .is_some_and(|[_, size]| {
+                    ctx.memory(|memory| memory.has_focus(size) || memory.had_focus_last_frame(size))
+                })
+            {
+                return;
+            }
             let (filter_input, path_input) = ctx.memory(|memory| {
                 // egui releases focus on Escape before app keyboard handling runs.
                 let was_focused = |id| memory.has_focus(id) || memory.had_focus_last_frame(id);
@@ -1868,7 +1882,7 @@ impl App {
                 preview: quick.map(|source| {
                     (
                         self.engine.tab(source).current(),
-                        self.interface.text_preview_style,
+                        &mut self.interface.text_preview_style,
                     )
                 }),
             };
