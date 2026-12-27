@@ -178,6 +178,7 @@ impl Preferences {
                     egui::Slider::new(&mut self.text_preview_style.size, FONT_SIZE_RANGE)
                         .suffix(" pt"),
                 );
+                ui.checkbox(&mut self.text_preview_style.wrap, "Wrap text");
             }
             Page::Panels => {
                 ui.label("Panel orientation");

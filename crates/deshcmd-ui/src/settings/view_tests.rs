@@ -102,6 +102,7 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
     draft.text_preview_style = TextPreviewStyle {
         font: UiFont::UbuntuLight,
         size: 20,
+        wrap: true,
     };
     draft.zoom = 115;
     app.save_settings(&draft, &ctx).unwrap();

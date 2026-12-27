@@ -19,6 +19,7 @@ pub(crate) const SELECTION_BG: Color32 = Color32::from_rgb(49, 75, 112);
 pub(crate) struct TextPreviewStyle {
     pub font: UiFont,
     pub size: u32,
+    pub wrap: bool,
 }
 
 impl Default for TextPreviewStyle {
@@ -26,6 +27,7 @@ impl Default for TextPreviewStyle {
         Self {
             font: UiFont::DejaVuSansMono,
             size: 12,
+            wrap: false,
         }
     }
 }
@@ -37,14 +39,38 @@ impl TextPreviewStyle {
             .clamp(*FONT_SIZE_RANGE.start(), *FONT_SIZE_RANGE.end());
         self.font.font_id(size as f32)
     }
+
+    pub fn scroll_area(self, vertical: bool) -> egui::ScrollArea {
+        let area = egui::ScrollArea::new([!self.wrap, vertical]).auto_shrink([false, false]);
+        if self.wrap {
+            area.horizontal_scroll_offset(0.)
+        } else {
+            area
+        }
+    }
 }
 
-pub(crate) fn show_text(ui: &mut Ui, id: Id, text: &str, font: FontId, visible_only: bool) -> Id {
-    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
-        let mut job =
-            egui::text::LayoutJob::simple(text.as_str().into(), font.clone(), TEXT, f32::INFINITY);
-        job.keep_trailing_whitespace = true;
-        ui.fonts_mut(|fonts| fonts.layout_job(job))
+fn layout_text(ui: &Ui, text: &str, font: &FontId, width: f32) -> Arc<egui::Galley> {
+    let mut job = LayoutJob::simple(text.into(), font.clone(), TEXT, width);
+    job.keep_trailing_whitespace = true;
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+pub(crate) fn show_text(
+    ui: &mut Ui,
+    id: Id,
+    text: &str,
+    style: TextPreviewStyle,
+    visible_only: bool,
+) -> Id {
+    let font = style.font_id();
+    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, width: f32| {
+        layout_text(
+            ui,
+            text.as_str(),
+            &font,
+            if style.wrap { width } else { f32::INFINITY },
+        )
     };
     show_selectable_text(ui, id, text, font.clone(), visible_only, &mut layouter)
 }
@@ -320,8 +346,9 @@ pub(crate) struct LargeTextView {
     requested: Option<u64>,
     failed: bool,
     window: Option<TextPreviewWindow>,
-    displayed_rows: Option<(u64, u64)>,
+    displayed_text: Option<(u64, usize, u64, usize)>,
     offset: u64,
+    wrapped_row: usize,
     wheel_remainder: f32,
     thumb_grab: f32,
 }
@@ -378,8 +405,9 @@ impl LargeTextView {
             requested: None,
             failed: false,
             window: None,
-            displayed_rows: None,
+            displayed_text: None,
             offset: 0,
+            wrapped_row: 0,
             wheel_remainder: 0.,
             thumb_grab: 0.,
         }
@@ -401,7 +429,7 @@ impl LargeTextView {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, font: FontId) -> Option<Id> {
+    pub fn show(&mut self, ui: &mut Ui, style: TextPreviewStyle) -> Option<Id> {
         if self.loading_since.is_some() {
             match self.results.try_recv() {
                 Ok(Ok(window)) => {
@@ -423,12 +451,12 @@ impl LargeTextView {
         }
         let bar = Rect::from_min_max(pos2(rect.right() - 10., rect.top()), rect.max);
         let viewport = Rect::from_min_max(rect.min, pos2(bar.left() - 4., rect.bottom()));
+        let font = style.font_id();
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
         let visible = ((viewport.height() - 12.) / row_height).floor().max(1.) as usize;
         let offset = self.offset;
-        // Keep the document position in bytes. egui only lays out a screenful,
-        // so neither scroll precision nor layout depends on the full file size.
-        let mut top = None;
+        // Keep the file position in bytes and lay out only the rows we visit.
+        let mut visible_text = None;
         let mut at_end = false;
         if let Some(window) = &self.window
             && window.bytes.contains(&offset)
@@ -438,27 +466,81 @@ impl LargeTextView {
                 .rows
                 .partition_point(|(start, _)| *start <= offset)
                 .saturating_sub(1);
-            let has_end = window.bytes.end == self.len;
-            let max_top = window
-                .rows
-                .len()
-                .saturating_sub(if has_end { visible } else { 1 });
-            let mut row = row.min(max_top);
+            let layout_row =
+                |row: usize| layout_text(ui, &window.rows[row].1, &font, viewport.width().max(24.));
+            let row_count = |row| {
+                if style.wrap {
+                    layout_row(row).rows.len()
+                } else {
+                    1
+                }
+            };
+            let last = window.rows.len() - 1;
+            let end = (last, row_count(last) - 1);
+            let move_rows = |top: (usize, usize), delta| {
+                if style.wrap {
+                    move_visual_rows(top, delta, end, row_count)
+                } else {
+                    (top.0.saturating_add_signed(delta).min(last), 0)
+                }
+            };
+            let mut top = (row, self.wrapped_row.min(row_count(row) - 1));
+            if offset == self.len - 1 && window.bytes.end == self.len {
+                top = end;
+            }
             if ui.rect_contains_pointer(rect) {
                 let wheel = ui.input_mut(|input| std::mem::take(&mut input.smooth_scroll_delta.y));
                 self.wheel_remainder -= wheel / row_height;
                 let steps = self.wheel_remainder.trunc();
                 self.wheel_remainder -= steps;
-                row = row.saturating_add_signed(steps as isize).min(max_top);
+                let steps = if style.wrap {
+                    (steps as isize).clamp(-(visible as isize), visible as isize)
+                } else {
+                    steps as isize
+                };
+                top = move_rows(top, steps);
             }
-            top = Some(row);
-            self.offset = window.rows[row].0;
-            at_end = has_end && row == max_top && self.offset > 0;
+            let screen_rows = visible.saturating_sub(1) as isize;
+            if window.bytes.end == self.len {
+                let max_top = move_rows(end, -screen_rows);
+                top = top.min(max_top);
+                at_end = top == max_top && top != (0, 0);
+            }
+            self.offset = window.rows[top.0].0;
+            self.wrapped_row = top.1;
+
+            let bottom = move_rows(top, screen_rows);
+            let start = if top.1 > 0 {
+                visual_row_byte(&window.rows[top.0].1, &layout_row(top.0), top.1)
+            } else {
+                0
+            };
+            let final_line = &window.rows[bottom.0].1;
+            let finish = if bottom.1 + 1 < row_count(bottom.0) {
+                visual_row_byte(final_line, &layout_row(bottom.0), bottom.1 + 1)
+            } else {
+                final_line.len()
+            };
+            let mut text = String::new();
+            for (index, (_, line)) in window.rows[top.0..=bottom.0].iter().enumerate() {
+                if index != 0 {
+                    text.push('\n');
+                }
+                let from = if index == 0 { start } else { 0 };
+                let to = if top.0 + index == bottom.0 {
+                    finish
+                } else {
+                    line.len()
+                };
+                text.push_str(&line[from..to]);
+            }
+            visible_text = Some(((self.offset, start, window.rows[bottom.0].0, finish), text));
         }
 
         let jump = self.scrollbar(ui, bar, at_end);
         if let Some(offset) = jump {
             self.offset = offset;
+            self.wrapped_row = 0;
             self.wheel_remainder = 0.;
             ui.ctx().request_repaint();
         }
@@ -471,24 +553,17 @@ impl LargeTextView {
             viewport,
             egui::Layout::top_down(egui::Align::Min),
         );
-        if let (Some(window), Some(top)) = (&self.window, top) {
-            let bottom = (top + visible).min(window.rows.len());
+        if let Some((range, text)) = visible_text {
             let id = contents.scope_id().with((&self.path, "text"));
-            let displayed_rows = Some((window.rows[top].0, window.rows[bottom - 1].0));
-            if self.displayed_rows != displayed_rows {
+            if self.displayed_text != Some(range) {
                 TextEdit::store_state(ui.ctx(), id, Default::default());
-                self.displayed_rows = displayed_rows;
+                self.displayed_text = Some(range);
             }
-            let text = window.rows[top..bottom]
-                .iter()
-                .map(|(_, text)| text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
             return Some(
-                egui::ScrollArea::horizontal()
+                style
+                    .scroll_area(false)
                     .id_salt(&self.path)
-                    .auto_shrink([false, false])
-                    .show(&mut contents, |ui| show_text(ui, id, &text, font, true))
+                    .show(&mut contents, |ui| show_text(ui, id, &text, style, true))
                     .inner,
             );
         } else if self
@@ -555,6 +630,43 @@ impl LargeTextView {
         }
         None
     }
+}
+
+fn move_visual_rows(
+    (mut row, visual): (usize, usize),
+    delta: isize,
+    end: (usize, usize),
+    row_count: impl Fn(usize) -> usize,
+) -> (usize, usize) {
+    let mut visual = visual as isize + delta;
+    while visual < 0 {
+        if row == 0 {
+            return (0, 0);
+        }
+        row -= 1;
+        visual += row_count(row) as isize;
+    }
+    loop {
+        let count = row_count(row) as isize;
+        if visual < count {
+            return (row, visual as usize);
+        }
+        if row == end.0 {
+            return end;
+        }
+        row += 1;
+        visual -= count;
+    }
+}
+
+fn visual_row_byte(text: &str, galley: &egui::Galley, row: usize) -> usize {
+    let chars = galley.rows[..row]
+        .iter()
+        .map(|row| row.char_count_excluding_newline().0)
+        .sum();
+    text.char_indices()
+        .nth(chars)
+        .map_or(text.len(), |(index, _)| index)
 }
 
 #[cfg(test)]

@@ -186,6 +186,7 @@ pub enum Icon {
     Up,
     Plus,
     Close,
+    Wrap,
     #[cfg(not(target_os = "macos"))]
     Minimize,
     #[cfg(not(target_os = "macos"))]
@@ -289,6 +290,19 @@ impl Icon {
                 line(&[(5., 4.), (1., 8.), (5., 12.)]);
                 line(&[(11., 4.), (15., 8.), (11., 12.)]);
                 line(&[(9., 3.), (7., 13.)]);
+            }
+            Self::Wrap => {
+                line(&[(1., 3.), (15., 3.)]);
+                line(&[
+                    (1., 7.),
+                    (13., 7.),
+                    (15., 9.),
+                    (15., 11.),
+                    (13., 13.),
+                    (6., 13.),
+                ]);
+                line(&[(8., 11.), (6., 13.), (8., 15.)]);
+                line(&[(1., 13.), (3., 13.)]);
             }
             Self::Video => {
                 rect(1., 3., 15., 13.);
@@ -524,6 +538,10 @@ pub fn icon_for(kind: deshcmd_engine::Kind) -> (Icon, C) {
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, title: &str, enabled: bool) -> egui::Response {
     custom_button(ui, icon, "", title, enabled, false, false, None)
+}
+
+pub fn icon_toggle(ui: &mut Ui, icon: Icon, title: &str, selected: bool) -> egui::Response {
+    custom_button(ui, icon, "", title, true, false, selected, None)
 }
 pub fn action(
     ui: &mut Ui,

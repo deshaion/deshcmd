@@ -1206,6 +1206,7 @@ fn app_storage_restores_workspace_and_independent_display_preferences() {
     app.interface.text_preview_style = text_preview::TextPreviewStyle {
         font: theme::UiFont::UbuntuLight,
         size: 23,
+        wrap: true,
     };
 
     let mut storage = MemoryStorage::default();
@@ -1894,6 +1895,95 @@ fn quick_view_changes_between_a_large_log_image_and_unavailable_file() {
 }
 
 #[test]
+fn quick_view_header_wraps_text_and_edits_the_shared_font_size() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().canonicalize().unwrap();
+    let contents = "A long preview line with several words. ".repeat(20);
+    std::fs::write(root.join("note.txt"), &contents).unwrap();
+    let ctx = egui::Context::default();
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = App::new(
+        &creation,
+        Box::new(TestDesktop::default()),
+        root.clone(),
+        [root.clone(), root],
+        true,
+    );
+    let mut frame = eframe::Frame::_new_kittest();
+    settle(&mut app);
+    app.apply(Action::ToggleQuick(Side::Left), &ctx);
+    let mut draw = |app: &mut App, events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280., 800.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.logic(&ctx, &mut frame);
+                app.ui(ui, &mut frame);
+            },
+        );
+        output.textures_delta.clear();
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == contents => Some(text.galley.clone()),
+            _ => None,
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(galley) = draw(&mut app, Vec::new()) {
+            assert_eq!(galley.rows.len(), 1);
+            break;
+        }
+        assert!(Instant::now() < deadline, "Quick View text did not load");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let [wrap, size] = app.interface.panes[Side::Right.index()]
+        .preview_header_ids
+        .unwrap();
+    let mut click = |app: &mut App, id| {
+        let pos = ctx.read_response(id).unwrap().rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        draw(app, vec![button(false)]);
+        draw(app, Vec::new())
+    };
+    let galley = click(&mut app, wrap).unwrap();
+    assert!(app.interface.text_preview_style.wrap);
+    assert!(galley.rows.len() > 1 && galley.size().x < 640.);
+
+    click(&mut app, size);
+    draw(&mut app, vec![egui::Event::Text("24".into())]);
+    let key = |key| {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+    draw(&mut app, key(Key::Enter));
+    assert_eq!(app.interface.text_preview_style.size, 24);
+    let galley = draw(&mut app, Vec::new()).unwrap();
+    assert_eq!(galley.job.sections[0].format.font_id.size, 24.);
+
+    // Re-enter the field via focus to test Escape without double-click timing.
+    ctx.memory_mut(|memory| memory.request_focus(size));
+    draw(&mut app, Vec::new());
+    draw(&mut app, vec![egui::Event::Text("30".into())]);
+    draw(&mut app, key(Key::Escape));
+    assert_eq!(app.interface.quick, Some(Side::Left));
+    assert_eq!(app.interface.text_preview_style.size, 24);
+}
+
+#[test]
 fn quick_view_copies_selected_text_with_the_keyboard_and_context_menu() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
@@ -1917,6 +2007,7 @@ fn quick_view_copies_selected_text_with_the_keyboard_and_context_menu() {
     let preview_style = text_preview::TextPreviewStyle {
         font: theme::UiFont::UbuntuLight,
         size: 19,
+        wrap: false,
     };
     app.interface.ui_font = theme::UiFont::DejaVuSansMono;
     theme::set_ui_font(&ctx, app.interface.ui_font);
