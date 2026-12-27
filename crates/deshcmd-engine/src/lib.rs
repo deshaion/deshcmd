@@ -1,5 +1,6 @@
 mod archives;
 mod changes;
+mod custom_commands;
 mod listing;
 pub mod multi_rename;
 mod navigation;
@@ -9,6 +10,7 @@ mod operations;
 #[cfg(feature = "perf")]
 mod perf;
 mod preview_cache;
+mod process;
 pub mod properties;
 pub mod read_pool;
 pub mod search;
@@ -31,6 +33,7 @@ pub use archives::{
     ArchiveOperation, ArchiveSelection, ArchiveSource, ExtractLayout, ExtractOptions, PackOptions,
     is_archive, preview_member,
 };
+pub use custom_commands::{CommandTargets, CustomCommand};
 pub use listing::{
     Column, Entry, Kind, Location, MatchOptions, Preview, Sort, TEXT_PREVIEW_BYTES, View, preview,
     preview_cancellable,
@@ -120,6 +123,7 @@ pub struct Settings {
     pub bookmarks: Vec<Bookmark>,
     pub favorites: Vec<Favorite>,
     pub open_with_commands: Vec<OpenWithCommand>,
+    pub custom_commands: Vec<CustomCommand>,
     pub stacked: bool,
     pub split: f32,
     pub linked: bool,
@@ -149,6 +153,7 @@ impl Default for Settings {
             bookmarks: Vec::new(),
             favorites: Vec::new(),
             open_with_commands: Vec::new(),
+            custom_commands: Vec::new(),
             stacked: false,
             split: 0.5,
             linked: false,
@@ -892,7 +897,7 @@ impl JobState {
 }
 pub struct Job {
     pub id: u64,
-    pub title: &'static str,
+    pub title: String,
     pub paths: JobPaths,
     pub target: Side,
     pub state: JobState,
@@ -2244,7 +2249,7 @@ impl Engine {
         let access = Arc::new(Access::new(&operation, &paths));
         self.jobs.push(Job {
             id: self.ids,
-            title: operation.label(),
+            title: operation.label().to_owned(),
             paths,
             target,
             state: if options.hold {

@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 use crate::{
     Command as Action, Engine, JobState, Location, MatchOptions, Operation, Settings, Side, Step,

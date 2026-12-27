@@ -148,6 +148,7 @@ impl Access {
         }
         match operation {
             Operation::Benchmark => {}
+            Operation::CustomCommand { .. } => writes.unknown = true,
             Operation::Verify { expected: None, .. } => reads.unknown = true,
             Operation::Verify { .. }
             | Operation::VerifyManifests { .. }

@@ -227,6 +227,10 @@ pub enum ManifestConflict {
 #[derive(Clone, Debug)]
 pub enum Operation {
     Archive(crate::ArchiveOperation),
+    CustomCommand {
+        command: crate::CustomCommand,
+        paths: Vec<PathBuf>,
+    },
     Transfer {
         paths: Vec<PathBuf>,
         destination: PathBuf,
@@ -309,9 +313,10 @@ pub struct JobPaths {
 }
 
 impl Operation {
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> &str {
         match self {
             Self::Archive(operation) => operation.label(),
+            Self::CustomCommand { command, .. } => command.name.trim(),
             Self::Transfer { moving: true, .. } => "Move",
             Self::Transfer { .. } => "Copy",
             Self::Rename { .. } => "Rename",
@@ -367,6 +372,7 @@ impl Operation {
             | Self::Wipe { paths, .. }
             | Self::Properties { paths, .. }
             | Self::Statistics(paths)
+            | Self::CustomCommand { paths, .. }
             | Self::Archive(ArchiveOperation::Test { paths, .. }) => (paths, None),
             Self::Combine { paths, output }
             | Self::Hash {
@@ -632,6 +638,33 @@ impl Worker<'_> {
         self.control.check()?;
         let message = match operation {
             Operation::Archive(operation) => self.archive(operation)?,
+            Operation::CustomCommand { command, paths } => {
+                command.validate()?;
+                if paths.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Select at least one item.",
+                    ));
+                }
+                self.progress.item_total = Some(paths.len());
+                let mut succeeded = 0;
+                for (index, path) in paths.iter().enumerate() {
+                    self.control.check()?;
+                    self.update(path, 0);
+                    if index == 0 {
+                        self.report_progress();
+                    }
+                    let result = command.run(path, &self.control);
+                    succeeded += usize::from(result.is_ok());
+                    self.attempt(path, result)?;
+                }
+                self.control.check()?;
+                if self.warnings.is_empty() {
+                    format!("Ran on {succeeded} item(s)")
+                } else {
+                    format!("Succeeded on {succeeded} of {} item(s)", paths.len())
+                }
+            }
             Operation::Transfer {
                 paths,
                 destination,

@@ -3,9 +3,9 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use tempfile::{NamedTempFile, TempDir, TempPath};
 
@@ -239,88 +239,14 @@ fn run(
     control: &Control,
     limit: Option<u64>,
 ) -> io::Result<()> {
-    control.check()?;
-    let mut errors = tempfile::tempfile()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(errors.try_clone()?)
-        .spawn()
-        .map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "Archive tool {:?} was not found. Install it or configure its path.",
-                        command.get_program()
-                    ),
-                )
-            } else {
-                error
-            }
-        })?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut paused = false;
-    let result = loop {
-        if control.is_cancelled() {
-            break Err(io::Error::other("Cancelled"));
-        }
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        {
-            let pause = control.is_paused();
-            if pause != paused {
-                // The PID belongs to our still-running child.
-                unsafe {
-                    libc::kill(
-                        child.id() as libc::pid_t,
-                        if pause { libc::SIGSTOP } else { libc::SIGCONT },
-                    )
-                };
-                paused = pause;
-            }
-        }
-        if let Some(limit) = limit {
-            match output.metadata() {
-                Ok(metadata) if metadata.len() > limit => {
-                    break Err(io::Error::other("Archive output exceeded its size limit"));
-                }
-                Err(error) => break Err(error),
-                _ => {}
-            }
-        }
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break Ok(()),
-            Ok(Some(status)) => {
-                let mut details = Vec::new();
-                errors.rewind()?;
-                errors.take(8192).read_to_end(&mut details)?;
-                let details = String::from_utf8_lossy(&details);
-                break Err(io::Error::other(if details.trim().is_empty() {
-                    format!("Archive tool exited with {status}")
-                } else {
-                    details.trim().to_owned()
-                }));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(15)),
-            Err(error) => break Err(error),
-        }
-    };
-    if result.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    result?;
-    if let Some(limit) = limit
-        && output.metadata()?.len() > limit
-    {
-        return Err(io::Error::other("Archive output exceeded its size limit"));
-    }
-    control.check()
+    crate::process::run(
+        command,
+        control,
+        crate::process::Output::Archive {
+            file: output,
+            limit,
+        },
+    )
 }
 
 #[derive(Clone, Debug)]

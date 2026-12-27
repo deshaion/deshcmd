@@ -1452,7 +1452,7 @@ impl App {
                 let Some(job) = self.engine.jobs.iter().find(|job| job.id == id) else {
                     return;
                 };
-                let mut dialog = Dialog::new(Kind::HelpDetail, tool, side, job.title, Vec::new());
+                let mut dialog = Dialog::new(Kind::HelpDetail, tool, side, &job.title, Vec::new());
                 let mut sections = Vec::new();
                 if !job.paths.items.is_empty() {
                     let mut items = String::from(if job.paths.destination.is_some() {
