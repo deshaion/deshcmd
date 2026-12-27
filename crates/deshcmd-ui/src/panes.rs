@@ -15,7 +15,7 @@ use crate::folder_sizes::FolderSizes;
 use crate::loading::{pending_since, spinner_ready};
 use crate::open_with;
 use crate::path_completion::PathCompletion;
-use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews, QUICK_PIXELS};
+use crate::previews::{CachedPreview, GALLERY_PIXELS, Previews};
 use crate::text_preview::{LargeTextView, TextPreviewStyle, show_text};
 use crate::{Action, child, path_label, theme::*};
 
@@ -1499,7 +1499,7 @@ fn gallery(
                             pos2(rect.right() - 4., rect.bottom() - 28.),
                         );
                         if entry.kind == engine::Kind::Image
-                            && let Some(CachedPreview::Image(texture, size)) =
+                            && let Some(CachedPreview::Image { texture, size, .. }) =
                                 previews.get(entry, GALLERY_PIXELS)
                         {
                             ui.painter().image(
@@ -1908,19 +1908,26 @@ fn show_preview(
         return None;
     };
     ui.label(label(&entry.name, 17., TEXT).strong());
-    ui.label(mono(
-        format!(
-            "{} · {}",
-            entry.kind.label(),
-            if entry.is_dir() {
-                entry.attributes.clone()
-            } else {
-                metric(entry.size)
-            }
-        ),
-        11.,
-        SUB,
-    ));
+    let preview = if entry.is_dir() {
+        None
+    } else {
+        previews.quick_preview(entry)
+    };
+    let details = if entry.is_dir() {
+        entry.attributes.clone()
+    } else {
+        metric(entry.size)
+    };
+    let mut metadata = format!("{} · {details}", entry.kind.label());
+    if let Some(CachedPreview::Image {
+        original_size: Some([width, height]),
+        ..
+    }) = preview
+    {
+        use std::fmt::Write as _;
+        let _ = write!(metadata, " · {width} × {height} px");
+    }
+    ui.label(mono(metadata, 11., SUB));
     if entry.is_dir() {
         if ui.button("Calculate folder size").clicked() {
             actions.push(Action::Tool(source, Tool::Statistics));
@@ -1931,8 +1938,8 @@ fn show_preview(
         }
         let preview_started = previews.focus_started();
         let plugin_generation = previews.focus_plugin_generation();
-        match previews.get(entry, QUICK_PIXELS) {
-            Some(CachedPreview::Image(texture, size)) => {
+        match preview {
+            Some(CachedPreview::Image { texture, size, .. }) => {
                 let bounds = ui.available_size() - vec2(4., 10.);
                 let target = contained_size(*size, bounds);
                 ui.vertical_centered(|ui| {

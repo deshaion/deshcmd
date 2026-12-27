@@ -64,7 +64,11 @@ impl Key {
 }
 
 pub(crate) enum CachedPreview {
-    Image(TextureHandle, egui::Vec2),
+    Image {
+        texture: TextureHandle,
+        size: egui::Vec2,
+        original_size: Option<[u32; 2]>,
+    },
     Text(String),
     Document(Vec<Block>),
     Interactive(Arc<interactive::Frame>),
@@ -566,12 +570,15 @@ impl Previews {
         self.focus_completed_load.take()
     }
 
+    pub(crate) fn quick_preview(&self, entry: &Entry) -> Option<&CachedPreview> {
+        self.cached.get(&self.quick_key(entry))
+    }
+
     pub(crate) fn get(&mut self, entry: &Entry, size: u32) -> Option<&CachedPreview> {
-        let key = if size == QUICK_PIXELS {
-            self.quick_key(entry)
-        } else {
-            Key::new(entry, size)
-        };
+        if size == QUICK_PIXELS {
+            return self.quick_preview(entry);
+        }
+        let key = Key::new(entry, size);
         if size == GALLERY_PIXELS && !self.cached.contains_key(&key) {
             if let Some(&id) = self.gallery_pending.get(&key) {
                 if self
@@ -687,7 +694,11 @@ impl Previews {
                     self.notices.insert(key.clone(), notice);
                 }
                 match preview {
-                    Preview::Image { size, rgba } => self.texture(&key, size, &rgba),
+                    Preview::Image {
+                        size,
+                        original_size,
+                        rgba,
+                    } => self.texture(&key, size, &rgba, Some(original_size)),
                     Preview::Text(text) => CachedPreview::Text(text),
                     Preview::Unavailable => CachedPreview::None,
                 }
@@ -714,7 +725,7 @@ impl Previews {
                 if let Some(info) = page {
                     CachedPreview::Page(PageImage::new(&self.ctx, &key, size, &rgba, info))
                 } else {
-                    self.texture(&key, size, &rgba)
+                    self.texture(&key, size, &rgba, None)
                 }
             }
         };
@@ -734,14 +745,24 @@ impl Previews {
         }
     }
 
-    fn texture(&self, key: &Key, size: [usize; 2], rgba: &[u8]) -> CachedPreview {
+    fn texture(
+        &self,
+        key: &Key,
+        size: [usize; 2],
+        rgba: &[u8],
+        original_size: Option<[u32; 2]>,
+    ) -> CachedPreview {
         let image = ColorImage::from_rgba_unmultiplied(size, rgba);
         let texture = self.ctx.load_texture(
             crate::path_label(&key.path),
             image,
             egui::TextureOptions::LINEAR,
         );
-        CachedPreview::Image(texture, vec2(size[0] as f32, size[1] as f32))
+        CachedPreview::Image {
+            texture,
+            size: vec2(size[0] as f32, size[1] as f32),
+            original_size,
+        }
     }
 }
 

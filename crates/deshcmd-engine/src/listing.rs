@@ -773,7 +773,12 @@ fn compare_names(a: &str, b: &str, natural: bool) -> Ordering {
 pub const TEXT_PREVIEW_BYTES: u64 = 24 * 1024;
 
 pub enum Preview {
-    Image { size: [usize; 2], rgba: Vec<u8> },
+    Image {
+        size: [usize; 2],
+        /// Pixel dimensions of the source image before thumbnail scaling.
+        original_size: [u32; 2],
+        rgba: Vec<u8>,
+    },
     Text(String),
     Unavailable,
 }
@@ -824,12 +829,14 @@ pub fn preview_cancellable(
             cancel.check()?;
             let decoded = reader.decode().map_err(io::Error::other)?;
             cancel.check()?;
+            let original_size = [decoded.width(), decoded.height()];
             let thumbnail = decoded.thumbnail(pixels, pixels);
             drop(decoded);
             cancel.check()?;
             let image = thumbnail.into_rgba8();
             return Ok(Preview::Image {
                 size: [image.width() as usize, image.height() as usize],
+                original_size,
                 rgba: image.into_raw(),
             });
         }

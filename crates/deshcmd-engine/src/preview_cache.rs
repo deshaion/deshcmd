@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::time::UNIX_EPOCH;
@@ -25,13 +25,14 @@ pub struct PreviewDiskCache {
 struct Thumbnail {
     key: blake3::Hash,
     size: [usize; 2],
+    original_size: [u32; 2],
     rgba: Vec<u8>,
 }
 
 impl PreviewDiskCache {
     pub fn new(cache_root: PathBuf) -> Self {
         // Bump the directory version when the key or thumbnail representation changes.
-        let directory = cache_root.join("previews-v1");
+        let directory = cache_root.join("previews-v2");
         let (writes, pending) = mpsc::sync_channel::<Thumbnail>(WRITE_QUEUE_CAPACITY);
         let target = directory.clone();
         std::thread::spawn(move || {
@@ -51,10 +52,19 @@ impl PreviewDiskCache {
         let (key, preview) = self.get_or_decode(source, pixels, cancel, || {
             preview_cancellable(source, Kind::Image, pixels, cancel)
         });
-        if let (Some(key), Preview::Image { size, rgba }) = (key, &preview) {
+        if let (
+            Some(key),
+            Preview::Image {
+                size,
+                original_size,
+                rgba,
+            },
+        ) = (key, &preview)
+        {
             let thumbnail = Thumbnail {
                 key,
                 size: *size,
+                original_size: *original_size,
                 rgba: rgba.clone(),
             };
             // A slow cache volume never holds up delivery of a decoded preview.
@@ -164,7 +174,7 @@ fn source_key(path: &Path, pixels: u32) -> io::Result<blake3::Hash> {
 }
 
 fn cache_path(directory: &Path, key: blake3::Hash) -> PathBuf {
-    directory.join(format!("{}.png", key.to_hex()))
+    directory.join(format!("{}.thumbnail", key.to_hex()))
 }
 
 fn load(path: &Path, pixels: u32) -> io::Result<Preview> {
@@ -172,8 +182,17 @@ fn load(path: &Path, pixels: u32) -> io::Result<Preview> {
     if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
         return Err(io::Error::other("Cached thumbnail is too large"));
     }
-    let file = File::open(path)?;
-    let mut reader = ImageReader::with_format(BufReader::new(file), ImageFormat::Png);
+    let mut file = BufReader::new(File::open(path)?);
+    // The original width and height are little-endian u32s before the PNG payload.
+    let mut width = [0; 4];
+    let mut height = [0; 4];
+    file.read_exact(&mut width)?;
+    file.read_exact(&mut height)?;
+    let original_size = [u32::from_le_bytes(width), u32::from_le_bytes(height)];
+    if original_size.contains(&0) {
+        return Err(io::Error::other("Invalid source image dimensions"));
+    }
+    let mut reader = ImageReader::with_format(file, ImageFormat::Png);
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(pixels);
     limits.max_image_height = Some(pixels);
@@ -184,6 +203,7 @@ fn load(path: &Path, pixels: u32) -> io::Result<Preview> {
     let _ = filetime::set_file_mtime(path, filetime::FileTime::now());
     Ok(Preview::Image {
         size: [image.width() as usize, image.height() as usize],
+        original_size,
         rgba: image.into_raw(),
     })
 }
@@ -204,6 +224,9 @@ fn store(directory: &Path, thumbnail: Thumbnail) -> io::Result<()> {
     let mut file = tempfile::Builder::new()
         .prefix(STAGING_PREFIX)
         .tempfile_in(directory)?;
+    for dimension in thumbnail.original_size {
+        file.write_all(&dimension.to_le_bytes())?;
+    }
     PngEncoder::new_with_quality(
         file.as_file_mut(),
         CompressionType::Fast,
@@ -241,7 +264,7 @@ fn trim(directory: &Path, max_bytes: u64, max_entries: usize) {
             }
             continue;
         }
-        let Some(hash) = name.strip_suffix(".png") else {
+        let Some(hash) = name.strip_suffix(".thumbnail") else {
             continue;
         };
         if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {

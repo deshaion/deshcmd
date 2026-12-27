@@ -397,7 +397,7 @@ fn quick_preview_distinguishes_text_images_and_unavailable_content() {
         .save(&picture)
         .unwrap();
     assert!(
-        matches!(preview(&picture, Kind::Image, 1), Preview::Image { size: [1, 1], rgba } if rgba == color.0)
+        matches!(preview(&picture, Kind::Image, 1), Preview::Image { size: [1, 1], original_size: [2, 2], rgba } if rgba == color.0)
     );
     assert!(matches!(
         preview(&text, Kind::Image, 16),
