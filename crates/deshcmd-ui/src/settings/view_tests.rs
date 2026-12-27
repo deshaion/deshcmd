@@ -38,6 +38,7 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
         Page::Interface,
         Page::Panels,
         Page::TextPreview,
+        Page::Plugins,
         Page::Navigation,
         Page::Confirmations,
         Page::Visibility,
@@ -55,6 +56,13 @@ fn settings_pages_render_and_saving_applies_display_and_visibility_changes() {
                 crate::tests::frame_contains(&shapes, "Font size"),
                 page == Page::TextPreview,
             );
+        }
+        if page == Page::Plugins {
+            assert!(crate::tests::frame_contains(&shapes, "Rescan"));
+            assert!(crate::tests::frame_contains(
+                &shapes,
+                "No compatible plugins found."
+            ));
         }
         assert!(
             app.preferences

@@ -1,18 +1,28 @@
+mod audio;
+mod interactive;
+mod pages;
+pub(crate) mod plugins;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
+use audio::Audio;
 use deshcmd_engine::{
     self as engine, ArchiveSource, Entry, Kind, Preview, Tab,
     read_pool::{Cancellation, ReadPool},
 };
+use deshcmd_viewer_host::native::{AudioInfo, Block, Snapshot};
 use eframe::egui::{self, ColorImage, TextureHandle, vec2};
+use pages::{PageImage, Pages};
+use plugins::Provider;
 
 pub(crate) const QUICK_PIXELS: u32 = 720;
 pub(crate) const GALLERY_PIXELS: u32 = 176;
 const PREVIEW_CACHE_CAPACITY: usize = 150;
+const DISPLAY_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const LOOKAHEAD: usize = 4;
 const LOOKBEHIND: usize = 2;
 const NEARBY_ROWS: usize = 48;
@@ -32,6 +42,8 @@ pub(super) struct Key {
     path: PathBuf,
     revision: Revision,
     pixels: u32,
+    plugin_generation: Option<u64>,
+    plugin_refresh: u64,
 }
 
 impl Key {
@@ -45,6 +57,8 @@ impl Key {
                     Revision::Archive(archive.revision)
                 }),
             pixels,
+            plugin_generation: None,
+            plugin_refresh: 0,
         }
     }
 }
@@ -52,20 +66,36 @@ impl Key {
 pub(crate) enum CachedPreview {
     Image(TextureHandle, egui::Vec2),
     Text(String),
+    Document(Vec<Block>),
+    Interactive(Arc<interactive::Frame>),
+    Page(PageImage),
+    Audio(AudioInfo),
     None,
 }
 
 type Decode = dyn Fn(&Key, Kind, Option<&ArchiveSource>, &Cancellation) -> Preview + Send + Sync;
-type Pool = ReadPool<u64, Option<Preview>>;
+enum Payload {
+    Builtin(Preview, String),
+    Plugin(Snapshot),
+}
+
+type Pool = ReadPool<u64, Option<Payload>>;
 
 pub(crate) struct Previews {
     ctx: egui::Context,
     decoder: Arc<Decode>,
     // Keep focused requests independent of speculative decodes and Gallery thumbnails.
     focus_pool: Pool,
+    providers: HashMap<String, (u64, Arc<Provider>)>,
+    plugin_refresh: u64,
+    plugin_generation: u64,
     prediction_pool: Pool,
     gallery_pool: Pool,
     focus: Option<Key>,
+    interactive: interactive::Interactive,
+    pages: Pages,
+    audio: Audio,
+    quick_tab: Option<u64>,
     focus_pending: bool,
     focus_loading_since: Option<Instant>,
     focus_completed_load: Option<Instant>,
@@ -73,17 +103,19 @@ pub(crate) struct Previews {
     warm_rejected: HashSet<Key>,
     page_done: HashSet<Key>,
     disk_enabled: bool,
-    warm_cache: VecDeque<(Key, Preview)>,
+    warm_cache: VecDeque<(Key, Payload)>,
     warm_bytes: usize,
     prefetch: bool,
     last_focus: Option<(u64, PathBuf)>,
     backwards: bool,
     gallery_pending: HashMap<Key, u64>,
     gallery_visible: HashSet<u64>,
-    gallery_ready: Option<(u64, Preview)>,
+    gallery_ready: Option<(u64, Payload)>,
     next_id: u64,
     pub(super) cached: HashMap<Key, CachedPreview>,
-    order: VecDeque<Key>,
+    order: VecDeque<(Key, usize)>,
+    cached_bytes: usize,
+    notices: HashMap<Key, String>,
 }
 
 impl Previews {
@@ -124,6 +156,9 @@ impl Previews {
         Self {
             ctx,
             decoder,
+            providers: HashMap::new(),
+            plugin_generation: 0,
+            plugin_refresh: 0,
             focus_pool: Pool::new(1, 1, wake.clone()),
             prediction_pool: Pool::new(
                 2,
@@ -132,6 +167,10 @@ impl Previews {
             ),
             gallery_pool: Pool::new(1, 32, wake),
             focus: None,
+            interactive: interactive::Interactive::default(),
+            pages: Pages::default(),
+            audio: Audio::default(),
+            quick_tab: None,
             focus_pending: false,
             focus_loading_since: None,
             focus_completed_load: None,
@@ -150,10 +189,124 @@ impl Previews {
             next_id: 0,
             cached: HashMap::new(),
             order: VecDeque::new(),
+            cached_bytes: 0,
+            notices: HashMap::new(),
         }
     }
 
+    pub(crate) fn set_providers(&mut self, providers: HashMap<String, Arc<Provider>>) {
+        let previous = std::mem::take(&mut self.providers);
+        self.providers = providers
+            .into_iter()
+            .map(|(extension, provider)| {
+                let registered = previous
+                    .get(&extension)
+                    .filter(|(_, old)| {
+                        Arc::ptr_eq(old, &provider)
+                            || old
+                                .identity
+                                .as_ref()
+                                .is_some_and(|id| provider.identity.as_ref() == Some(id))
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        self.plugin_generation += 1;
+                        (self.plugin_generation, provider)
+                    });
+                (extension, registered)
+            })
+            .collect();
+        let active: HashSet<_> = self
+            .providers
+            .values()
+            .map(|(generation, _)| *generation)
+            .collect();
+        self.retain_plugin_previews(|key| {
+            key.plugin_generation
+                .is_none_or(|generation| active.contains(&generation))
+        });
+    }
+
+    pub(crate) fn refresh_plugins(&mut self) {
+        self.plugin_refresh += 1;
+        self.retain_plugin_previews(|key| key.plugin_generation.is_none());
+    }
+
+    fn retain_plugin_previews(&mut self, keep: impl Fn(&Key) -> bool) {
+        self.order.retain(|(key, bytes)| {
+            if !keep(key) {
+                self.cached_bytes -= *bytes;
+                self.cached.remove(key);
+                self.notices.remove(key);
+                false
+            } else {
+                true
+            }
+        });
+        self.warm_cache.retain(|(key, payload)| {
+            if !keep(key) {
+                self.warm_bytes -= payload_bytes(payload);
+                false
+            } else {
+                true
+            }
+        });
+        if self.focus.as_ref().is_some_and(|key| !keep(key)) {
+            self.pages.clear(&self.ctx);
+            self.interactive.clear(&self.ctx);
+            self.audio.clear(&self.ctx);
+            self.focus_pool.retain(|_| false);
+        }
+        self.warm_pending.retain(|key, _| keep(key));
+        self.warm_rejected.retain(keep);
+        self.prediction_pool
+            .retain(|id| self.warm_pending.values().any(|&wanted| id == wanted));
+    }
+
+    fn registered_provider(&self, entry: &Entry) -> Option<&(u64, Arc<Provider>)> {
+        if entry.archive.is_some() || entry.is_dir() {
+            return None;
+        }
+        self.providers.get(&entry.extension)
+    }
+
+    fn provider(&self, entry: &Entry) -> Option<&Arc<Provider>> {
+        self.registered_provider(entry)
+            .map(|(_, provider)| provider)
+    }
+
+    fn quick_key(&self, entry: &Entry) -> Key {
+        let mut key = Key::new(entry, QUICK_PIXELS);
+        if let Some((generation, _)) = self.registered_provider(entry) {
+            key.plugin_generation = Some(*generation);
+            key.plugin_refresh = self.plugin_refresh;
+        }
+        key
+    }
+
+    fn nearby(&self, entry: &Entry, open: bool) -> bool {
+        if let Some(provider) = self.provider(entry) {
+            return (provider.nearby)() && entry.modified.is_some();
+        }
+        entry.kind == Kind::Image || open && matches!(entry.kind, Kind::Text | Kind::Code)
+    }
+
+    pub(crate) fn focus_plugin_generation(&self) -> Option<u64> {
+        self.focus.as_ref()?.plugin_generation
+    }
+
+    pub(crate) fn focus_notice(&self) -> Option<&str> {
+        self.notices.get(self.focus.as_ref()?).map(String::as_str)
+    }
+
     pub(crate) fn update(&mut self, tab: &Tab, open: bool, page: Option<Range<usize>>) {
+        let quick_tab = open.then_some(tab.id);
+        if self.quick_tab != quick_tab {
+            self.pages.clear(&self.ctx);
+            self.interactive.clear(&self.ctx);
+            self.audio.clear(&self.ctx);
+            self.quick_tab = quick_tab;
+        }
         let focused = tab.current();
         let mut neighbors = Vec::new();
         if let (Some(position), Some(entry)) = (tab.cursor_position(), focused) {
@@ -168,10 +321,7 @@ impl Previews {
                 _ => self.backwards = false,
             }
             if self.prefetch {
-                let previewable = |entry: &&Entry| {
-                    entry.kind == Kind::Image
-                        || open && matches!(entry.kind, Kind::Text | Kind::Code)
-                };
+                let previewable = |entry: &&Entry| self.nearby(entry, open);
                 let forward = (position + 1..tab.visible_count())
                     .take(NEARBY_ROWS)
                     .filter_map(|i| tab.visible_entry(i))
@@ -233,10 +383,13 @@ impl Previews {
         open: bool,
         page: &[&Entry],
     ) {
-        let current = focused.map(|entry| Key::new(entry, QUICK_PIXELS));
+        let current = focused.map(|entry| self.quick_key(entry));
         let focus = current.as_ref().filter(|_| open);
         self.focus_completed_load = None;
         if self.focus.as_ref() != focus {
+            self.pages.clear(&self.ctx);
+            self.interactive.clear(&self.ctx);
+            self.audio.clear(&self.ctx);
             self.focus_pool.retain(|_| false);
             self.focus_pending = false;
             self.focus_loading_since = None;
@@ -245,9 +398,9 @@ impl Previews {
 
         let mut warm: Vec<_> = focused
             .into_iter()
-            .filter(|entry| self.prefetch && !open && entry.kind == Kind::Image)
+            .filter(|entry| self.prefetch && !open && self.nearby(entry, false))
             .chain(neighbors.iter().copied().filter(|_| self.prefetch))
-            .map(|entry| (Key::new(entry, QUICK_PIXELS), entry))
+            .map(|entry| (self.quick_key(entry), entry))
             .collect();
         let near = warm.len();
         let mut wanted = HashSet::with_capacity(warm.len() + page.len());
@@ -319,6 +472,7 @@ impl Previews {
                         0,
                         key.clone(),
                         entry,
+                        self.provider(entry).cloned(),
                         false,
                     );
                 }
@@ -346,6 +500,8 @@ impl Previews {
                     id,
                     key.clone(),
                     entry,
+                    key.plugin_generation
+                        .and_then(|_| self.provider(entry).cloned()),
                     true,
                 ) {
                     self.warm_pending.insert(key.clone(), id);
@@ -359,7 +515,7 @@ impl Previews {
         }
     }
 
-    fn store_warm(&mut self, key: Key, preview: Preview) {
+    fn store_warm(&mut self, key: Key, preview: Payload) {
         self.warm_bytes += payload_bytes(&preview);
         self.warm_cache.push_back((key, preview));
         while self.warm_bytes > WARM_CACHE_BYTES || self.warm_cache.len() > 32 {
@@ -374,21 +530,31 @@ impl Previews {
         id: u64,
         key: Key,
         entry: &Entry,
+        provider: Option<Arc<Provider>>,
         speculative: bool,
     ) -> bool {
         let decoder = decoder.clone();
         let kind = entry.kind;
         let archive = entry.archive.clone();
         pool.submit(id, move |cancel| {
+            let mut notice = String::new();
+            if let Some(provider) = provider {
+                match (provider.decode)(&key, speculative, cancel) {
+                    Ok(snapshot) => {
+                        let payload = Payload::Plugin(snapshot);
+                        return (!speculative || payload_bytes(&payload) <= SPECULATIVE_BYTES)
+                            .then_some(payload);
+                    }
+                    Err(_) if speculative || cancel.cancelled() => return None,
+                    Err(error) => notice = error,
+                }
+            }
             let preview = decoder(&key, kind, archive.as_deref(), cancel);
-            // Enforce the budget before a result enters the pool’s ready slot.
-            if speculative
-                && (matches!(preview, Preview::Unavailable)
-                    || payload_bytes(&preview) > SPECULATIVE_BYTES)
-            {
+            if speculative && matches!(preview, Preview::Unavailable) {
                 return None;
             }
-            Some(preview)
+            let payload = Payload::Builtin(preview, notice);
+            (!speculative || payload_bytes(&payload) <= SPECULATIVE_BYTES).then_some(payload)
         })
     }
 
@@ -401,7 +567,11 @@ impl Previews {
     }
 
     pub(crate) fn get(&mut self, entry: &Entry, size: u32) -> Option<&CachedPreview> {
-        let key = Key::new(entry, size);
+        let key = if size == QUICK_PIXELS {
+            self.quick_key(entry)
+        } else {
+            Key::new(entry, size)
+        };
         if size == GALLERY_PIXELS && !self.cached.contains_key(&key) {
             if let Some(&id) = self.gallery_pending.get(&key) {
                 if self
@@ -424,6 +594,7 @@ impl Previews {
                     id,
                     key.clone(),
                     entry,
+                    None,
                     false,
                 ) {
                     self.gallery_pending.insert(key.clone(), id);
@@ -432,6 +603,67 @@ impl Previews {
             }
         }
         self.cached.get(&key)
+    }
+
+    pub(crate) fn preview_control_focused(&self, ctx: &egui::Context) -> bool {
+        self.interactive.focused(ctx, false)
+            || self.pages.button_focused(ctx)
+            || self.audio.control_focused(ctx)
+    }
+
+    pub(crate) fn viewer_keyboard(&mut self, ctx: &egui::Context) {
+        self.pages.keyboard(ctx);
+        self.interactive.keyboard(ctx);
+    }
+
+    pub(crate) fn viewer_slider_focused(&self, ctx: &egui::Context) -> bool {
+        self.interactive.focused(ctx, true) || self.audio.slider_focused(ctx)
+    }
+
+    pub(crate) fn show_interactive(
+        &mut self,
+        ui: &mut egui::Ui,
+        entry: &Entry,
+        frame: Arc<interactive::Frame>,
+    ) -> Option<egui::Id> {
+        let key = self.quick_key(entry);
+        if self.focus.as_ref() != Some(&key) {
+            return None;
+        }
+        let provider = self.provider(entry)?.clone();
+        self.interactive
+            .show(ui, &key, &provider, frame, &mut self.audio)
+    }
+
+    pub(crate) fn show_audio(&mut self, ui: &mut egui::Ui, entry: &Entry, info: &AudioInfo) {
+        let key = self.quick_key(entry);
+        if self.focus.as_ref() == Some(&key)
+            && let Some(provider) = self.provider(entry).cloned()
+        {
+            self.audio.show(ui, &key, &provider, info);
+        }
+    }
+
+    pub(crate) fn stop_obsolete_audio(&mut self, tab: &Tab, open: bool) {
+        if self.audio.is_active()
+            && (!open
+                || self.quick_tab != Some(tab.id)
+                || tab.pending_navigation().is_some()
+                || tab
+                    .current()
+                    .is_none_or(|entry| self.focus.as_ref() != Some(&self.quick_key(entry))))
+        {
+            self.audio.clear(&self.ctx);
+        }
+    }
+
+    pub(crate) fn show_page(&mut self, ui: &mut egui::Ui, entry: &Entry, first: &PageImage) {
+        let key = self.quick_key(entry);
+        if self.focus.as_ref() == Some(&key)
+            && let Some(provider) = self.provider(entry).cloned()
+        {
+            self.pages.show(ui, &key, &provider, first);
+        }
     }
 
     pub(crate) fn finish_frame(&mut self) {
@@ -447,25 +679,53 @@ impl Previews {
         }
     }
 
-    fn cache(&mut self, key: Key, preview: Preview) {
-        let cached = match preview {
-            Preview::Image { size, rgba } => {
-                let image = ColorImage::from_rgba_unmultiplied(size, &rgba);
-                let texture = self.ctx.load_texture(
-                    crate::path_label(&key.path),
-                    image,
-                    egui::TextureOptions::LINEAR,
-                );
-                CachedPreview::Image(texture, vec2(size[0] as f32, size[1] as f32))
+    fn cache(&mut self, key: Key, payload: Payload) {
+        let bytes = payload_bytes(&payload);
+        let cached = match payload {
+            Payload::Builtin(preview, notice) => {
+                if !notice.is_empty() {
+                    self.notices.insert(key.clone(), notice);
+                }
+                match preview {
+                    Preview::Image { size, rgba } => self.texture(&key, size, &rgba),
+                    Preview::Text(text) => CachedPreview::Text(text),
+                    Preview::Unavailable => CachedPreview::None,
+                }
             }
-            Preview::Text(text) => CachedPreview::Text(text),
-            Preview::Unavailable => CachedPreview::None,
+            Payload::Plugin(Snapshot::Document(blocks)) => CachedPreview::Document(blocks),
+            Payload::Plugin(Snapshot::Interactive {
+                interaction,
+                content,
+            }) => interactive::Frame::new(&self.ctx, &key, interaction, *content)
+                .map_or(CachedPreview::None, CachedPreview::Interactive),
+            Payload::Plugin(Snapshot::Audio(info)) => CachedPreview::Audio(info),
+            // PCM is accepted only by an active session, never by prepare or prefetch.
+            Payload::Plugin(
+                Snapshot::Pcm { .. } | Snapshot::Video(_) | Snapshot::TimedVideo(_),
+            ) => CachedPreview::None,
+            Payload::Plugin(Snapshot::Surface {
+                width,
+                height,
+                rgba,
+                page,
+                ..
+            }) => {
+                let size = [width as usize, height as usize];
+                if let Some(info) = page {
+                    CachedPreview::Page(PageImage::new(&self.ctx, &key, size, &rgba, info))
+                } else {
+                    self.texture(&key, size, &rgba)
+                }
+            }
         };
         self.cached.insert(key.clone(), cached);
-        self.order.push_back(key);
-        while self.order.len() > PREVIEW_CACHE_CAPACITY {
-            if let Some(old) = self.order.pop_front() {
+        self.order.push_back((key, bytes));
+        self.cached_bytes += bytes;
+        while self.order.len() > PREVIEW_CACHE_CAPACITY || self.cached_bytes > DISPLAY_CACHE_BYTES {
+            if let Some((old, bytes)) = self.order.pop_front() {
                 self.cached.remove(&old);
+                self.notices.remove(&old);
+                self.cached_bytes -= bytes;
                 if self.focus.as_ref() == Some(&old) {
                     self.focus_completed_load = None;
                     self.ctx.request_repaint();
@@ -473,13 +733,58 @@ impl Previews {
             }
         }
     }
+
+    fn texture(&self, key: &Key, size: [usize; 2], rgba: &[u8]) -> CachedPreview {
+        let image = ColorImage::from_rgba_unmultiplied(size, rgba);
+        let texture = self.ctx.load_texture(
+            crate::path_label(&key.path),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        CachedPreview::Image(texture, vec2(size[0] as f32, size[1] as f32))
+    }
 }
 
-fn payload_bytes(preview: &Preview) -> usize {
-    match preview {
-        Preview::Image { rgba, .. } => rgba.capacity(),
-        Preview::Text(text) => text.capacity(),
-        Preview::Unavailable => 0,
+fn payload_bytes(payload: &Payload) -> usize {
+    match payload {
+        Payload::Builtin(preview, notice) => {
+            notice.capacity()
+                + match preview {
+                    Preview::Image { rgba, .. } => rgba.capacity(),
+                    Preview::Text(text) => text.capacity(),
+                    Preview::Unavailable => 0,
+                }
+        }
+        Payload::Plugin(snapshot) => snapshot_bytes(snapshot),
+    }
+}
+
+fn snapshot_bytes(snapshot: &Snapshot) -> usize {
+    match snapshot {
+        Snapshot::Interactive {
+            interaction,
+            content,
+        } => interaction.bytes() + snapshot_bytes(content),
+        Snapshot::Surface { rgba, page, .. } => {
+            rgba.capacity() + page.map_or(0, |_| size_of::<deshcmd_viewer_host::native::PageInfo>())
+        }
+        Snapshot::Video(video) => {
+            size_of::<deshcmd_viewer_host::native::VideoPoster>() + video.image.rgba.capacity()
+        }
+        Snapshot::TimedVideo(frame) => frame.as_ref().map_or(0, |frame| frame.rgba.capacity()),
+        Snapshot::Audio(info) => size_of::<AudioInfo>() + info.title.capacity(),
+        Snapshot::Pcm { frames, .. } => frames.capacity() * size_of::<[f32; 2]>(),
+        Snapshot::Document(blocks) => {
+            blocks.capacity() * size_of::<Block>()
+                + blocks
+                    .iter()
+                    .map(|block| {
+                        block.text.capacity()
+                            + block.runs.capacity()
+                                * size_of::<deshcmd_viewer_host::native::TextRun>()
+                    })
+                    .sum::<usize>()
+        }
     }
 }
 

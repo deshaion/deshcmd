@@ -85,7 +85,10 @@ fn quick_view_restarts_the_spinner_delay_after_gallery_eviction() {
 
     for index in 0..PREVIEW_CACHE_CAPACITY {
         let thumb = image(&format!("thumb-{index}.png"));
-        previews.cache(Key::new(&thumb, GALLERY_PIXELS), pixel());
+        previews.cache(
+            Key::new(&thumb, GALLERY_PIXELS),
+            Payload::Builtin(pixel(), String::new()),
+        );
     }
     assert!(previews.get(&file, QUICK_PIXELS).is_none());
 
@@ -286,23 +289,19 @@ fn opens_warmed_image_and_steps_through_ready_neighbors_without_decoding_again()
     let (mut previews, jobs) = gated_previews();
     let (a, b, c) = (image("a"), image("b"), image("c"));
     previews.update_quick(Some(&a), &[&b, &c], false, &[]);
-    for _ in 0..2 {
+    for completed in 1..=3 {
         jobs.recv_timeout(TIMEOUT)
             .unwrap()
             .finish
             .send(pixel())
             .unwrap();
-        previews.update_quick(Some(&a), &[&b, &c], false, &[]);
+        // Pump completions as the UI does. The bounded pool cannot start
+        // another queued read until a ready result has been drained.
+        wait_for(|| {
+            previews.update_quick(Some(&a), &[&b, &c], false, &[]);
+            previews.warm_cache.len() == completed
+        });
     }
-    jobs.recv_timeout(TIMEOUT)
-        .unwrap()
-        .finish
-        .send(pixel())
-        .unwrap();
-    wait_for(|| {
-        previews.update_quick(Some(&a), &[&b, &c], false, &[]);
-        previews.warm_cache.len() == 3
-    });
     assert!(previews.cached.is_empty());
     for entry in [&a, &b, &c] {
         previews.update_quick(Some(entry), &[], true, &[]);
@@ -351,12 +350,12 @@ fn completes_the_page_without_filling_the_in_memory_neighbor_cache() {
         let job = jobs.recv_timeout(TIMEOUT).unwrap();
         assert!(decoded.insert(job.path));
         job.finish.send(pixel()).unwrap();
-        previews.update_quick(Some(&entries[0]), &[], false, &page);
+        wait_for(|| {
+            previews.update_quick(Some(&entries[0]), &[], false, &page);
+            previews.page_done.len() == decoded.len()
+        });
     }
-    wait_for(|| {
-        previews.update_quick(Some(&entries[0]), &[], false, &page);
-        previews.page_done.len() == entries.len()
-    });
+    assert_eq!(previews.page_done.len(), entries.len());
     assert_eq!(previews.warm_cache.len(), 1);
     assert!(previews.warm_pending.is_empty());
     assert!(jobs.try_recv().is_err());
@@ -388,4 +387,213 @@ fn focused_preview_retries_a_speculative_failure() {
             Some(CachedPreview::Image(..))
         )
     });
+}
+
+fn plugin_entry() -> Entry {
+    let mut file = image("notes.qvdemo");
+    file.kind = Kind::Text;
+    file.extension = "qvdemo".into();
+    file.modified = Some(SystemTime::UNIX_EPOCH);
+    file
+}
+
+fn document(text: &str) -> Snapshot {
+    Snapshot::Document(vec![Block {
+        kind: deshcmd_viewer_host::native::BlockKind::Paragraph,
+        runs: Vec::new(),
+        text: text.into(),
+    }])
+}
+
+#[test]
+fn plugin_warms_with_quick_view_closed_and_promotes_without_a_foreground_call() {
+    let (mut previews, builtin) = gated_previews();
+    let (send, calls) = mpsc::channel();
+    previews.set_providers(HashMap::from([(
+        "qvdemo".into(),
+        Arc::new(Provider {
+            native: None,
+            identity: None,
+            nearby: Box::new(|| true),
+            decode: Box::new(move |_, speculative, _| {
+                send.send(speculative).unwrap();
+                Ok(document(if speculative { "warm" } else { "foreground" }))
+            }),
+        }),
+    )]));
+    let mut file = plugin_entry();
+    previews.update_quick(Some(&file), &[], false, &[]);
+    assert!(calls.recv_timeout(TIMEOUT).unwrap());
+    wait_for(|| {
+        previews.update_quick(Some(&file), &[], false, &[]);
+        previews.warm_cache.len() == 1
+    });
+    previews.update_quick(Some(&file), &[], true, &[]);
+    assert!(
+        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks)) if blocks[0].text == "warm")
+    );
+    assert!(calls.try_recv().is_err());
+
+    let key = previews.quick_key(&file);
+    let current = Arc::clone(previews.provider(&file).unwrap());
+    previews.set_providers(HashMap::from([
+        ("qvdemo".into(), current),
+        (
+            "unrelated".into(),
+            Arc::new(Provider {
+                native: None,
+                identity: None,
+                nearby: Box::new(|| false),
+                decode: Box::new(|_, _, _| Ok(document("unrelated"))),
+            }),
+        ),
+    ]));
+    assert!(previews.quick_key(&file) == key);
+    assert!(previews.get(&file, QUICK_PIXELS).is_some());
+
+    file.size += 1;
+    previews.update_quick(Some(&file), &[], true, &[]);
+    assert!(!calls.recv_timeout(TIMEOUT).unwrap());
+    wait_for(|| {
+        previews.update_quick(Some(&file), &[], true, &[]);
+        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks)) if blocks[0].text == "foreground")
+    });
+
+    previews.set_providers(HashMap::new());
+    assert!(previews.get(&file, QUICK_PIXELS).is_none());
+    previews.update_quick(Some(&file), &[], true, &[]);
+    assert_eq!(builtin.recv_timeout(TIMEOUT).unwrap().path, file.path);
+}
+
+#[test]
+fn declined_prediction_retries_on_focus_then_falls_back_to_builtin() {
+    let (mut previews, builtin) = gated_previews();
+    let (send, calls) = mpsc::channel();
+    previews.set_providers(HashMap::from([(
+        "qvdemo".into(),
+        Arc::new(Provider {
+            native: None,
+            identity: None,
+            nearby: Box::new(|| true),
+            decode: Box::new(move |_, speculative, _| {
+                send.send(speculative).unwrap();
+                Err(if speculative {
+                    String::new()
+                } else {
+                    "Plugin unavailable.".into()
+                })
+            }),
+        }),
+    )]));
+    let file = plugin_entry();
+    previews.update_quick(Some(&file), &[], false, &[]);
+    assert!(calls.recv_timeout(TIMEOUT).unwrap());
+    wait_for(|| {
+        previews.update_quick(Some(&file), &[], false, &[]);
+        previews.warm_rejected.len() == 1
+    });
+    assert!(builtin.try_recv().is_err());
+    previews.update_quick(Some(&file), &[], true, &[]);
+    assert!(!calls.recv_timeout(TIMEOUT).unwrap());
+    let job = builtin.recv_timeout(TIMEOUT).unwrap();
+    job.finish.send(Preview::Text("built-in".into())).unwrap();
+    wait_for(|| {
+        previews.update_quick(Some(&file), &[], true, &[]);
+        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Text(text)) if text == "built-in")
+    });
+    assert_eq!(previews.focus_notice(), Some("Plugin unavailable."));
+}
+
+#[test]
+fn foreground_only_plugin_does_not_predict_and_old_work_is_cancelled_on_replacement() {
+    let (mut previews, _) = gated_previews();
+    let (send, calls) = mpsc::channel();
+    let mut file = plugin_entry();
+    previews.set_providers(HashMap::from([(
+        "qvdemo".into(),
+        Arc::new(Provider {
+            native: None,
+            identity: None,
+            nearby: Box::new(|| false),
+            decode: Box::new(move |_, speculative, cancel| {
+                let (finish, result) = mpsc::channel();
+                send.send((speculative, cancel.clone(), finish)).unwrap();
+                result.recv_timeout(TIMEOUT).unwrap()
+            }),
+        }),
+    )]));
+    previews.update_quick(Some(&file), &[], false, &[]);
+    assert!(previews.warm_pending.is_empty());
+    previews.update_quick(Some(&file), &[], true, &[]);
+    let (speculative, cancel, finish) = calls.recv_timeout(TIMEOUT).unwrap();
+    assert!(!speculative);
+
+    previews.set_providers(HashMap::from([(
+        "qvdemo".into(),
+        Arc::new(Provider {
+            native: None,
+            identity: None,
+            nearby: Box::new(|| false),
+            decode: Box::new(|_, _, _| Ok(document("new provider"))),
+        }),
+    )]));
+    file.size += 1;
+    previews.update_quick(Some(&file), &[], true, &[]);
+    assert!(cancel.cancelled());
+    finish.send(Ok(document("stale provider"))).unwrap();
+    wait_for(|| {
+        previews.update_quick(Some(&file), &[], true, &[]);
+        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks)) if blocks[0].text == "new provider")
+    });
+}
+
+#[test]
+fn promotes_a_prefetched_first_page_without_opening_a_session() {
+    let (mut previews, builtin) = gated_previews();
+    let (send, calls) = mpsc::channel();
+    let mut a = plugin_entry();
+    a.extension = "pdf".into();
+    a.path = "a.pdf".into();
+    let mut b = a.clone();
+    b.path = "b.pdf".into();
+    previews.set_providers(HashMap::from([(
+        "pdf".into(),
+        Arc::new(Provider {
+            native: None,
+            identity: None,
+            nearby: Box::new(|| true),
+            decode: Box::new(move |key, speculative, _| {
+                send.send((key.path.clone(), speculative)).unwrap();
+                Ok(Snapshot::Surface {
+                    width: 1,
+                    height: 1,
+                    stride: 4,
+                    rgba: vec![255; 4],
+                    page: Some(deshcmd_viewer_host::native::PageInfo {
+                        number: 1,
+                        count: 2,
+                    }),
+                })
+            }),
+        }),
+    )]));
+    previews.update_quick(Some(&a), &[&b], true, &[]);
+    assert_eq!(
+        calls.recv_timeout(TIMEOUT).unwrap(),
+        (a.path.clone(), false)
+    );
+    wait_for(|| {
+        previews.update_quick(Some(&a), &[&b], true, &[]);
+        previews.warm_cache.len() == 1
+    });
+    assert_eq!(calls.recv_timeout(TIMEOUT).unwrap(), (b.path.clone(), true));
+    previews.update_quick(Some(&b), &[], true, &[]);
+    assert!(matches!(
+        previews.get(&b, QUICK_PIXELS),
+        Some(CachedPreview::Page(first)) if first.info.number == 1 && first.info.count == 2
+    ));
+    assert!(previews.warm_cache.is_empty());
+    assert!(calls.try_recv().is_err());
+    assert!(builtin.try_recv().is_err());
+    assert!(!previews.pages.has_worker());
 }

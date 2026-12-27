@@ -178,6 +178,7 @@ pub struct App {
     dialog: Option<Dialog>,
     find_files: find_files::FindFiles,
     preferences: Option<settings::Preferences>,
+    plugins: settings::plugins::Plugins,
     open_with: open_with::Menu,
     places: std::sync::Arc<Vec<Place>>,
     read_places: fn() -> Vec<Place>,
@@ -202,6 +203,11 @@ impl App {
         initial: [PathBuf; 2],
         fresh: bool,
     ) -> Self {
+        let mut plugins = settings::plugins::Plugins::default();
+        plugins.preferences = context
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "quick_view_plugins"))
+            .unwrap_or_default();
         let ui_font = context
             .storage
             .and_then(|storage| eframe::get_value(storage, "ui_font"))
@@ -276,6 +282,7 @@ impl App {
             dialog: None,
             find_files: find_files::FindFiles::new(context.storage),
             preferences: None,
+            plugins,
             places_cache: probes::ReadCache::new(&context.egui_ctx, 1, Duration::from_secs(10), 1),
             trash_launch: None,
             spaces: probes::ReadCache::new(&context.egui_ctx, 2, Duration::from_secs(10), 32),
@@ -292,6 +299,10 @@ impl App {
             update: None,
             update_check: None,
         }
+    }
+
+    pub fn start_plugin_scan(&mut self, ctx: &egui::Context, roots: Vec<PathBuf>) {
+        self.plugins.start(ctx, roots);
     }
 
     pub fn open_initial_directories(
@@ -391,6 +402,9 @@ impl App {
     fn apply(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::Command(command) => {
+                if matches!(command, Command::Refresh) {
+                    self.previews.refresh_plugins();
+                }
                 if let Command::Step(side, ..) | Command::Find(side, ..) = command {
                     self.interface.focus_scroll = Some(side);
                     ctx.request_repaint();
@@ -1312,6 +1326,11 @@ impl App {
         }
         let side = self.engine.settings.active;
         let editing = self.text_field_focused(ctx);
+        let preview_control_focused =
+            self.interface.quick.is_some() && self.previews.preview_control_focused(ctx);
+        if self.interface.quick.is_some() && !editing {
+            self.previews.viewer_keyboard(ctx);
+        }
         let pressed = |mods, key| ctx.input_mut(|input| input.consume_key(mods, key));
         let just = |key| pressed(egui::Modifiers::NONE, key);
         let command = |key| pressed(egui::Modifiers::COMMAND, key);
@@ -1320,23 +1339,7 @@ impl App {
         // egui records directional widget navigation before the app consumes keys.
         let stop_widget_navigation =
             || ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-        let exact = |modifiers, key| {
-            ctx.input_mut(|input| {
-                let before = input.events.len();
-                input.events.retain(|event| {
-                    !matches!(
-                        event,
-                        egui::Event::Key {
-                            key: event_key,
-                            modifiers: event_modifiers,
-                            pressed: true,
-                            ..
-                        } if *event_key == key && event_modifiers.matches_exact(modifiers)
-                    )
-                });
-                before != input.events.len()
-            })
-        };
+        let exact = |modifiers, key| consume_exact_key(ctx, modifiers, key);
         if just(Key::F1) {
             self.interface.show_help = true;
             return;
@@ -1410,6 +1413,14 @@ impl App {
             }
         }
         if editing {
+            if let Some(source) = self.interface.quick
+                && self
+                    .preview_text_id()
+                    .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
+                && (just(Key::F3) || exact(egui::Modifiers::CTRL, Key::Q))
+            {
+                actions.push(Action::ToggleQuick(source));
+            }
             return;
         }
 
@@ -1500,7 +1511,9 @@ impl App {
         if alt(Key::ArrowRight) {
             actions.push(Action::Command(Command::Forward(side)));
         }
-        let left = exact(egui::Modifiers::NONE, Key::ArrowLeft);
+        let viewer_slider_focused =
+            self.interface.quick.is_some() && self.previews.viewer_slider_focused(ctx);
+        let left = !viewer_slider_focused && exact(egui::Modifiers::NONE, Key::ArrowLeft);
         if left {
             stop_widget_navigation();
         }
@@ -1540,7 +1553,7 @@ impl App {
                 actions.push(Action::Command(Command::Step(side, step, extend)));
             }
         }
-        if (just(Key::Space) || just(Key::Insert))
+        if ((!preview_control_focused && just(Key::Space)) || just(Key::Insert))
             && let Some(entry) = self.engine.tab(side).current()
         {
             actions.push(Action::Command(Command::Select(
@@ -1549,19 +1562,21 @@ impl App {
                 engine::Select::Toggle,
             )));
         }
-        if exact(egui::Modifiers::SHIFT, Key::Enter) {
-            if let Some(entry) = self.engine.tab(side).current()
-                && !entry.is_dir()
-                && entry.archive.is_none()
+        if !preview_control_focused {
+            if exact(egui::Modifiers::SHIFT, Key::Enter) {
+                if let Some(entry) = self.engine.tab(side).current()
+                    && !entry.is_dir()
+                    && entry.archive.is_none()
+                {
+                    actions.push(Action::OpenWithShortcut(side, entry.path.clone()));
+                }
+            } else if just(Key::Enter)
+                && let Some(entry) = self.engine.tab(side).current().cloned()
             {
-                actions.push(Action::OpenWithShortcut(side, entry.path.clone()));
+                actions.push(Action::Open(side, entry, false));
             }
-        } else if just(Key::Enter)
-            && let Some(entry) = self.engine.tab(side).current().cloned()
-        {
-            actions.push(Action::Open(side, entry, false));
         }
-        if exact(egui::Modifiers::NONE, Key::ArrowRight) {
+        if !viewer_slider_focused && exact(egui::Modifiers::NONE, Key::ArrowRight) {
             stop_widget_navigation();
             if let Some(entry) = self
                 .engine
@@ -1899,6 +1914,24 @@ impl App {
     }
 }
 
+fn consume_exact_key(ctx: &egui::Context, modifiers: egui::Modifiers, key: Key) -> bool {
+    ctx.input_mut(|input| {
+        let before = input.events.len();
+        input.events.retain(|event| {
+            !matches!(
+                event,
+                egui::Event::Key {
+                    key: event_key,
+                    modifiers: event_modifiers,
+                    pressed: true,
+                    ..
+                } if *event_key == key && event_modifiers.matches_exact(modifiers)
+            )
+        });
+        before != input.events.len()
+    })
+}
+
 fn queue_paths(ui: &mut Ui, paths: &engine::JobPaths) {
     let item = paths.items.first();
     let destination = paths.destination.as_deref();
@@ -1988,6 +2021,12 @@ fn verification_status(progress: &engine::Progress, state: JobState) -> Option<S
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.engine.poll();
+        if self
+            .plugins
+            .poll(self.preferences.as_mut().map(|draft| &mut draft.plugins))
+        {
+            self.previews.set_providers(self.plugins.providers());
+        }
         if let Some(side) = self.engine.take_revealed_preview() {
             self.interface.quick = Some(side);
         }
@@ -2091,6 +2130,9 @@ impl eframe::App for App {
             self.interface.about = None;
         }
         self.update_dialog(&ctx);
+        let source = self.interface.quick.unwrap_or(self.engine.settings.active);
+        self.previews
+            .stop_obsolete_audio(self.engine.tab(source), self.interface.quick.is_some());
         self.publish_text_clipboard(&ctx);
         self.record_notice();
         if !self.interface.show_bottom_bar
@@ -2109,6 +2151,7 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, "quick_view_plugins", &self.plugins.preferences);
         eframe::set_value(storage, "workspace", &self.engine.snapshot());
         eframe::set_value(storage, "find_templates", &self.find_files.templates);
         eframe::set_value(
