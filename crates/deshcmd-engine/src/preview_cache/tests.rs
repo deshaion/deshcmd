@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 fn image() -> Preview {
     Preview::Image {
         size: [2, 1],
+        original_size: [1200, 600],
         rgba: vec![1, 2, 3, 4, 251, 252, 253, 255],
     }
 }
@@ -20,7 +21,12 @@ fn reuses_exact_thumbnail_across_instances_and_invalidates_on_source_change() {
     let key = source_key(&source, 720).unwrap();
     let destination = cache_path(&first.directory, key);
     let (write_key, preview) = first.get_or_decode(&source, 720, &cancel, image);
-    let Preview::Image { size, rgba } = preview else {
+    let Preview::Image {
+        size,
+        original_size,
+        rgba,
+    } = preview
+    else {
         panic!("expected image")
     };
     first
@@ -28,6 +34,7 @@ fn reuses_exact_thumbnail_across_instances_and_invalidates_on_source_change() {
         .send(Thumbnail {
             key: write_key.unwrap(),
             size,
+            original_size,
             rgba,
         })
         .unwrap();
@@ -43,8 +50,9 @@ fn reuses_exact_thumbnail_across_instances_and_invalidates_on_source_change() {
         reopened.get_or_decode(&source, 720, &cancel, || panic!("decoded source on hit"));
     assert!(write_key.is_none());
     assert!(matches!((hit, image()),
-        (Preview::Image { size, rgba }, Preview::Image { size: expected, rgba: pixels })
-            if size == expected && rgba == pixels));
+        (Preview::Image { size, original_size, rgba },
+         Preview::Image { size: expected, original_size: expected_original, rgba: pixels })
+            if size == expected && original_size == expected_original && rgba == pixels));
 
     fs::write(&source, "replaced").unwrap();
     filetime::set_file_mtime(&source, filetime::FileTime::from_unix_time(1, 0)).unwrap();
@@ -164,7 +172,7 @@ fn background_preview_returns_before_the_cache_write() {
 fn startup_reclaims_staging_files_after_live_writer_releases_lock() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().canonicalize().unwrap();
-    let directory = root.join("previews-v1");
+    let directory = root.join("previews-v2");
     let guard = cache_lock(&directory).unwrap();
     let abandoned = directory.join(format!("{STAGING_PREFIX}abandoned"));
     let active = directory.join(format!("{STAGING_PREFIX}active"));

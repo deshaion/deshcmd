@@ -63,6 +63,7 @@ fn wait_for(mut done: impl FnMut() -> bool) {
 fn pixel() -> Preview {
     Preview::Image {
         size: [1, 1],
+        original_size: [1, 1],
         rgba: vec![255; 4],
     }
 }
@@ -261,6 +262,7 @@ fn bounds_prediction_bytes_and_cancels_on_revision_change_and_close() {
         .finish
         .send(Preview::Image {
             size: [1, 1],
+            original_size: [1, 1],
             rgba: Vec::with_capacity(SPECULATIVE_BYTES + 1),
         })
         .unwrap();
@@ -307,7 +309,7 @@ fn opens_warmed_image_and_steps_through_ready_neighbors_without_decoding_again()
         previews.update_quick(Some(entry), &[], true, &[]);
         assert!(matches!(
             previews.get(entry, QUICK_PIXELS),
-            Some(CachedPreview::Image(..))
+            Some(CachedPreview::Image { .. })
         ));
     }
     assert!(jobs.try_recv().is_err());
@@ -384,7 +386,7 @@ fn focused_preview_retries_a_speculative_failure() {
         previews.update_quick(Some(&file), &[], true, &[]);
         matches!(
             previews.get(&file, QUICK_PIXELS),
-            Some(CachedPreview::Image(..))
+            Some(CachedPreview::Image { .. })
         )
     });
 }

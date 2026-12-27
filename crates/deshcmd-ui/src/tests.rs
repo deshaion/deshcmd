@@ -1762,7 +1762,7 @@ fn opening_a_folder_fills_its_disk_preview_page_without_moving_the_cursor() {
     let root = fixture.path().canonicalize().unwrap();
     let photos = root.join("photos");
     let cache = root.join("cache");
-    let thumbnails = cache.join("previews-v1");
+    let thumbnails = cache.join("previews-v2");
     std::fs::create_dir_all(photos.join("12800x7200")).unwrap();
     for index in 0..25 {
         std::fs::write(photos.join(format!("{index:02}.png")), PREVIEW_TEST_PNG).unwrap();
@@ -1798,7 +1798,12 @@ fn opening_a_folder_fills_its_disk_preview_page_without_moving_the_cursor() {
         let count = std::fs::read_dir(&thumbnails).map_or(0, |entries| {
             entries
                 .flatten()
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "png"))
+                .filter(|entry| {
+                    entry
+                        .path()
+                        .extension()
+                        .is_some_and(|ext| ext == "thumbnail")
+                })
                 .count()
         });
         if count == 25 {
@@ -1875,14 +1880,16 @@ fn quick_view_changes_between_a_large_log_image_and_unavailable_file() {
     });
     await_preview(&mut app, &image, &|app, shapes| {
         frame_contains(shapes, "pixel.png")
+            && frame_contains(shapes, "1 × 1 px")
             && app
                 .previews
                 .cached
                 .values()
-                .any(|item| matches!(item, previews::CachedPreview::Image(_, size) if size.x == size.y && size.x > 0.))
+                .any(|item| matches!(item, previews::CachedPreview::Image { size, .. } if size.x == size.y && size.x > 0.))
     });
     await_preview(&mut app, &binary, &|_, shapes| {
         frame_contains(shapes, "Preview unavailable for this file.")
+            && !frame_contains(shapes, "1 × 1 px")
     });
 }
 

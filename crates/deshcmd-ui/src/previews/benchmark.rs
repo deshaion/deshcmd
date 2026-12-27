@@ -127,7 +127,7 @@ fn quick_view_prefetch_latency() {
                         return false;
                     };
                     let handle = match app.previews.get(entry, QUICK_PIXELS) {
-                        Some(CachedPreview::Image(handle, _)) => handle,
+                        Some(CachedPreview::Image { texture, .. }) => texture,
                         Some(CachedPreview::Page(first)) => &first.texture,
                         Some(CachedPreview::Interactive(frame)) => {
                             let Some(texture) = frame.texture() else {
@@ -254,7 +254,7 @@ fn quick_view_prefetch_latency() {
 fn quick_view_cold_page_disk_fill() {
     let directory = PathBuf::from(std::env::var_os("DESHCMD_PREVIEW_BENCH_DIR").unwrap());
     let root = tempfile::tempdir().unwrap();
-    let cache = root.path().join("previews-v1");
+    let cache = root.path().join("previews-v2");
     let ctx = egui::Context::default();
     let creation = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut app = App::new(
@@ -296,7 +296,12 @@ fn quick_view_cold_page_disk_fill() {
             .map(|entries| {
                 entries
                     .flatten()
-                    .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "png"))
+                    .filter(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .is_some_and(|ext| ext == "thumbnail")
+                    })
                     .count()
             })
             .unwrap_or_default();
