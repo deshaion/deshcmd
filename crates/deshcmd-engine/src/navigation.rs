@@ -86,6 +86,30 @@ fn validate_path(path: &Path, cancel: &Cancellation) -> io::Result<Location> {
     )))
 }
 
+fn resolve_reveal(
+    location: Location,
+    target: &Path,
+    archive_member: bool,
+    preview: bool,
+    cancel: &Cancellation,
+) -> io::Result<Option<Destination>> {
+    let name = target
+        .file_name()
+        .ok_or_else(|| io::Error::other("No target filename"))?;
+    let selection = location.display_path().join(name);
+    let hidden = if archive_member {
+        name.to_string_lossy().starts_with('.')
+    } else {
+        listing::Entry::from_path(selection.clone(), &HashMap::new(), cancel)?.hidden
+    };
+    Ok(Some(Destination::Reveal {
+        location,
+        path: selection,
+        hidden,
+        preview,
+    }))
+}
+
 fn resolve_path(base: &Path, home: &Path, path: &Path) -> PathBuf {
     if path == Path::new("~") {
         home.to_owned()
@@ -209,6 +233,62 @@ impl Engine {
         self.request_path(side, path, new_tab, background, peer, true, false)
     }
 
+    pub(super) fn follow_document_link(
+        &mut self,
+        side: Side,
+        document: &Path,
+        destination: &str,
+    ) -> io::Result<()> {
+        if self
+            .tab(side)
+            .current()
+            .is_none_or(|entry| entry.path != document || entry.archive.is_some())
+        {
+            return Ok(());
+        }
+        let relative = document_image::relative_path(destination).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected a relative file link within the document folder",
+            )
+        })?;
+        let root = document
+            .parent()
+            .ok_or_else(|| io::Error::other("No document folder"))?
+            .to_owned();
+        let target = root.join(&relative);
+        let folder = target
+            .parent()
+            .ok_or_else(|| io::Error::other("No link target folder"))?
+            .to_owned();
+        self.submit_reveal(side, folder, false, move |intent, cancel| {
+            cancel.check()?;
+            let root = root.canonicalize()?;
+            let file = document_image::open_document_file(&root, &relative).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("Cannot follow {}: {error}", crate::path_label(&relative)),
+                )
+            })?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other(
+                    "Document link target is not a regular file",
+                ));
+            }
+            cancel.check()?;
+            let parent = intent.path.canonicalize()?;
+            if !parent.starts_with(&root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Document link leaves its folder",
+                ));
+            }
+            resolve_reveal(Location::Directory(parent), &target, false, true, cancel)
+        })?;
+        self.tab_mut(side).pending_link_source = Some(document.to_owned());
+        Ok(())
+    }
+
     pub(super) fn reveal(
         &mut self,
         side: Side,
@@ -221,6 +301,21 @@ impl Engine {
             .parent()
             .ok_or_else(|| io::Error::other("No containing directory"))?
             .to_owned();
+        self.submit_reveal(side, parent, background, move |intent, cancel| {
+            let location = validate_path(&intent.path, cancel)?;
+            resolve_reveal(location, &target, hit.member.is_some(), preview, cancel)
+        })
+    }
+
+    fn submit_reveal(
+        &mut self,
+        side: Side,
+        path: PathBuf,
+        background: bool,
+        validate: impl FnOnce(&Intent, &Cancellation) -> io::Result<Option<Destination>>
+        + Send
+        + 'static,
+    ) -> io::Result<()> {
         if !background {
             self.focus_revision += 1;
         }
@@ -229,29 +324,12 @@ impl Engine {
             focus: (!background).then_some(self.focus_revision),
             open_tab: background,
             background,
-            path: parent.clone(),
+            path,
             peer: None,
             quiet: false,
             startup: false,
         };
-        self.submit_navigation(side, intent, move |_, cancel| {
-            let location = validate_path(&parent, cancel)?;
-            let name = target
-                .file_name()
-                .ok_or_else(|| io::Error::other("No result filename"))?;
-            let selection = location.display_path().join(name);
-            let hidden = if hit.member.is_some() {
-                name.to_string_lossy().starts_with('.')
-            } else {
-                listing::Entry::from_path(selection.clone(), &HashMap::new(), cancel)?.hidden
-            };
-            Ok(Some(Destination::Reveal {
-                location,
-                path: selection,
-                hidden,
-                preview,
-            }))
-        })
+        self.submit_navigation(side, intent, validate)
     }
 
     pub(super) fn navigate_without_focus(&mut self, side: Side, path: &Path) -> io::Result<()> {
@@ -441,7 +519,7 @@ impl Engine {
     }
 
     pub(super) fn install_navigation(&mut self) {
-        for (key, (intent, result)) in self.navigation.pool.drain() {
+        for (key, (mut intent, result)) in self.navigation.pool.drain() {
             let Some(side) = Side::ALL.into_iter().find(|&side| {
                 let pane = self.pane(side);
                 if key.independent {
@@ -457,6 +535,27 @@ impl Engine {
                 let tab = self.tab_mut(side);
                 tab.pending_navigation = None;
                 tab.cached_history = None;
+                if let Some(source) = tab.pending_link_source.take() {
+                    if tab.current().is_none_or(|entry| entry.path != source) {
+                        continue;
+                    }
+                    if let Ok(Some(Destination::Reveal { location, path, .. })) = &result {
+                        // Moving the cursor within a listing must preserve its marks.
+                        if tab.location() == location {
+                            if tab.visible_position(path).is_some() {
+                                tab.pending_reveal = Some((path.clone(), true));
+                            } else {
+                                self.notice = Some(format!(
+                                    "Target is unavailable or excluded: {}",
+                                    crate::path_label(path)
+                                ));
+                            }
+                            continue;
+                        }
+                        // Keep a marked listing available when leaving its directory.
+                        intent.open_tab = !tab.selected.is_empty();
+                    }
+                }
             }
             match result {
                 Ok(Some(destination)) => {
@@ -496,7 +595,7 @@ impl Engine {
                 tab.cursor = None;
                 tab.cursor_position = None;
                 self.notice = Some(format!(
-                    "Search result is unavailable or excluded: {}",
+                    "Target is unavailable or excluded: {}",
                     crate::path_label(&path)
                 ));
             }
@@ -525,7 +624,7 @@ impl Engine {
                 let options = view_options(&self.settings, &self.ignore, tab);
                 if !options.shown_name(&display_name(&path), hidden) {
                     self.notice = Some(format!(
-                        "Search result is excluded by panel visibility settings: {}",
+                        "Target is excluded by panel visibility settings: {}",
                         crate::path_label(&path)
                     ));
                     return;
@@ -684,6 +783,123 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
+    }
+
+    fn document_fixture() -> (tempfile::TempDir, Engine, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        for name in ["start.md", "target.md", "other.md"] {
+            std::fs::write(root.join(name), "test").unwrap();
+        }
+        std::fs::create_dir(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/next.md"), "test").unwrap();
+        let mut engine = Engine::new(
+            root.clone(),
+            [root.clone(), root.clone()],
+            Settings::default(),
+            || {},
+        );
+        wait(&mut engine, |e| !e.tab(Side::Left).busy());
+        engine.dispatch(Command::Select(
+            Side::Left,
+            root.join("start.md"),
+            Select::Cursor,
+        ));
+        (dir, engine, root)
+    }
+
+    #[test]
+    fn document_link_preserves_marks() {
+        let (_dir, mut engine, root) = document_fixture();
+        engine.dispatch(Command::MarkAll(Side::Left));
+        let marked = engine.tab(Side::Left).selected.clone();
+        assert!(!marked.is_empty());
+        engine.dispatch(Command::FollowDocumentLink {
+            side: Side::Left,
+            document: root.join("start.md"),
+            destination: "target.md".into(),
+        });
+        wait(&mut engine, |e| !e.tab(Side::Left).busy());
+        assert_eq!(
+            engine.tab(Side::Left).current().unwrap().path,
+            root.join("target.md")
+        );
+        assert_eq!(engine.tab(Side::Left).selected, marked);
+        engine.dispatch(Command::FollowDocumentLink {
+            side: Side::Left,
+            document: root.join("target.md"),
+            destination: "docs/next.md".into(),
+        });
+        wait(&mut engine, |e| !e.tab(Side::Left).busy());
+        assert_eq!(
+            engine.tab(Side::Left).current().unwrap().path,
+            root.join("docs/next.md")
+        );
+        assert_eq!(engine.pane(Side::Left).tabs[0].selected, marked);
+    }
+
+    #[test]
+    fn document_link_yields_to_newer_selection_before_poll() {
+        let (_dir, mut engine, root) = document_fixture();
+        engine.dispatch(Command::FollowDocumentLink {
+            side: Side::Left,
+            document: root.join("start.md"),
+            destination: "docs/next.md".into(),
+        });
+        engine.dispatch(Command::Select(
+            Side::Left,
+            root.join("other.md"),
+            Select::Cursor,
+        ));
+        wait(&mut engine, |e| !e.tab(Side::Left).busy());
+        engine.poll();
+        assert_eq!(
+            engine.tab(Side::Left).current().unwrap().path,
+            root.join("other.md")
+        );
+        assert_eq!(engine.take_revealed_preview(), None);
+    }
+    #[test]
+    fn follows_local_document_links_in_the_source_pane() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let sub = root.join("docs");
+        std::fs::create_dir(&sub).unwrap();
+        let source = root.join("start.md");
+        let target = sub.join("Café notes.md");
+        std::fs::write(&source, "").unwrap();
+        std::fs::write(&target, "").unwrap();
+        let mut engine = Engine::new(
+            root.clone(),
+            [root.clone(), root.clone()],
+            Settings::default(),
+            || {},
+        );
+        wait(&mut engine, |e| !e.tab(Side::Left).busy());
+        engine.dispatch(Command::Select(Side::Left, source.clone(), Select::Cursor));
+        assert_eq!(engine.tab(Side::Left).current().unwrap().path, source);
+        let follow = |engine: &mut Engine, destination: &str| {
+            engine.dispatch(Command::FollowDocumentLink {
+                side: Side::Left,
+                document: source.clone(),
+                destination: destination.into(),
+            });
+            wait(engine, |e| !e.tab(Side::Left).busy());
+        };
+        follow(&mut engine, "docs/missing.md");
+        assert_eq!(engine.tab(Side::Left).current().unwrap().path, source);
+        for invalid in [
+            "https://example.com/notes.md",
+            "docs/%2e%2e/../outside.md",
+            "#heading",
+        ] {
+            follow(&mut engine, invalid);
+            assert_eq!(engine.tab(Side::Left).current().unwrap().path, source);
+        }
+        follow(&mut engine, "docs/Caf%C3%A9%20notes.md");
+        assert_eq!(engine.tab(Side::Left).current().unwrap().path, target);
+        assert_eq!(engine.tab(Side::Right).base(), root);
+        assert_eq!(engine.take_revealed_preview(), Some(Side::Left));
     }
 
     fn gated(

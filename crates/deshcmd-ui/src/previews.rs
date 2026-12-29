@@ -14,7 +14,7 @@ use deshcmd_engine::{
     self as engine, ArchiveSource, Entry, Kind, Preview, Tab,
     read_pool::{Cancellation, ReadPool},
 };
-use deshcmd_viewer_host::native::{AudioInfo, Block, Snapshot};
+use deshcmd_viewer_host::native::{AudioInfo, Block, BlockKind, DocumentStyle, Snapshot};
 use eframe::egui::{self, ColorImage, TextureHandle, vec2};
 use pages::{PageImage, Pages};
 use plugins::Provider;
@@ -63,6 +63,11 @@ impl Key {
     }
 }
 
+pub(crate) struct DocumentImage {
+    pub(crate) block: usize,
+    pub(crate) texture: TextureHandle,
+}
+
 pub(crate) enum CachedPreview {
     Image {
         texture: TextureHandle,
@@ -70,7 +75,7 @@ pub(crate) enum CachedPreview {
         original_size: Option<[u32; 2]>,
     },
     Text(String),
-    Document(Vec<Block>),
+    Document(Vec<Block>, Vec<DocumentImage>, Option<Box<DocumentStyle>>),
     Interactive(Arc<interactive::Frame>),
     Page(PageImage),
     Audio(AudioInfo),
@@ -80,7 +85,13 @@ pub(crate) enum CachedPreview {
 type Decode = dyn Fn(&Key, Kind, Option<&ArchiveSource>, &Cancellation) -> Preview + Send + Sync;
 enum Payload {
     Builtin(Preview, String),
-    Plugin(Snapshot),
+    Plugin(Snapshot, Vec<DecodedDocumentImage>),
+}
+
+struct DecodedDocumentImage {
+    block: usize,
+    size: [usize; 2],
+    rgba: Vec<u8>,
 }
 
 type Pool = ReadPool<u64, Option<Payload>>;
@@ -545,7 +556,24 @@ impl Previews {
             if let Some(provider) = provider {
                 match (provider.decode)(&key, speculative, cancel) {
                     Ok(snapshot) => {
-                        let payload = Payload::Plugin(snapshot);
+                        let images = match &snapshot {
+                            Snapshot::Document(blocks)
+                            | Snapshot::StyledDocument { blocks, .. } => {
+                                if speculative
+                                    && blocks
+                                        .iter()
+                                        .any(|block| matches!(block.kind, BlockKind::Image(_)))
+                                {
+                                    return None;
+                                }
+                                document_images(&key, blocks, cancel)
+                            }
+                            _ => Vec::new(),
+                        };
+                        if cancel.cancelled() {
+                            return None;
+                        }
+                        let payload = Payload::Plugin(snapshot, images);
                         return (!speculative || payload_bytes(&payload) <= SPECULATIVE_BYTES)
                             .then_some(payload);
                     }
@@ -703,31 +731,36 @@ impl Previews {
                     Preview::Unavailable => CachedPreview::None,
                 }
             }
-            Payload::Plugin(Snapshot::Document(blocks)) => CachedPreview::Document(blocks),
-            Payload::Plugin(Snapshot::Interactive {
-                interaction,
-                content,
-            }) => interactive::Frame::new(&self.ctx, &key, interaction, *content)
-                .map_or(CachedPreview::None, CachedPreview::Interactive),
-            Payload::Plugin(Snapshot::Audio(info)) => CachedPreview::Audio(info),
-            // PCM is accepted only by an active session, never by prepare or prefetch.
-            Payload::Plugin(
-                Snapshot::Pcm { .. } | Snapshot::Video(_) | Snapshot::TimedVideo(_),
-            ) => CachedPreview::None,
-            Payload::Plugin(Snapshot::Surface {
-                width,
-                height,
-                rgba,
-                page,
-                ..
-            }) => {
-                let size = [width as usize, height as usize];
-                if let Some(info) = page {
-                    CachedPreview::Page(PageImage::new(&self.ctx, &key, size, &rgba, info))
-                } else {
-                    self.texture(&key, size, &rgba, None)
+            Payload::Plugin(snapshot, images) => match snapshot {
+                Snapshot::Document(blocks) => self.cache_document(blocks, images, None),
+                Snapshot::StyledDocument { blocks, style } => {
+                    self.cache_document(blocks, images, Some(style))
                 }
-            }
+                Snapshot::Interactive {
+                    interaction,
+                    content,
+                } => interactive::Frame::new(&self.ctx, &key, interaction, *content)
+                    .map_or(CachedPreview::None, CachedPreview::Interactive),
+                Snapshot::Audio(info) => CachedPreview::Audio(info),
+                // PCM is accepted only by an active session, never by prepare or prefetch.
+                Snapshot::Pcm { .. } | Snapshot::Video(_) | Snapshot::TimedVideo(_) => {
+                    CachedPreview::None
+                }
+                Snapshot::Surface {
+                    width,
+                    height,
+                    rgba,
+                    page,
+                    ..
+                } => {
+                    let size = [width as usize, height as usize];
+                    if let Some(info) = page {
+                        CachedPreview::Page(PageImage::new(&self.ctx, &key, size, &rgba, info))
+                    } else {
+                        self.texture(&key, size, &rgba, None)
+                    }
+                }
+            },
         };
         self.cached.insert(key.clone(), cached);
         self.order.push_back((key, bytes));
@@ -743,6 +776,26 @@ impl Previews {
                 }
             }
         }
+    }
+
+    fn cache_document(
+        &self,
+        blocks: Vec<Block>,
+        images: Vec<DecodedDocumentImage>,
+        style: Option<Box<DocumentStyle>>,
+    ) -> CachedPreview {
+        let images = images
+            .into_iter()
+            .map(|image| DocumentImage {
+                block: image.block,
+                texture: self.ctx.load_texture(
+                    "document image",
+                    ColorImage::from_rgba_unmultiplied(image.size, &image.rgba),
+                    egui::TextureOptions::LINEAR,
+                ),
+            })
+            .collect();
+        CachedPreview::Document(blocks, images, style)
     }
 
     fn texture(
@@ -766,6 +819,49 @@ impl Previews {
     }
 }
 
+fn document_images(
+    key: &Key,
+    blocks: &[Block],
+    cancel: &Cancellation,
+) -> Vec<DecodedDocumentImage> {
+    const MAX_IMAGES: usize = 8;
+    const IMAGE_PIXELS: u32 = 512;
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| match &block.kind {
+            BlockKind::Image(destination) => Some((index, destination)),
+            _ => None,
+        })
+        .take(MAX_IMAGES)
+        .take_while(|_| !cancel.cancelled())
+        .filter_map(|(block, destination)| {
+            let Preview::Image { size, rgba, .. } =
+                engine::preview_document_image(&key.path, destination, IMAGE_PIXELS, cancel)
+            else {
+                return None;
+            };
+            Some(DecodedDocumentImage { block, size, rgba })
+        })
+        .collect()
+}
+
+fn document_bytes(blocks: &Vec<Block>) -> usize {
+    blocks.capacity() * size_of::<Block>()
+        + blocks
+            .iter()
+            .map(|block| {
+                let destination_bytes = match &block.kind {
+                    BlockKind::Image(destination) => destination.capacity(),
+                    _ => 0,
+                };
+                destination_bytes
+                    + block.text.capacity()
+                    + block.runs.capacity() * size_of::<deshcmd_viewer_host::native::TextRun>()
+            })
+            .sum::<usize>()
+}
+
 fn payload_bytes(payload: &Payload) -> usize {
     match payload {
         Payload::Builtin(preview, notice) => {
@@ -776,7 +872,14 @@ fn payload_bytes(payload: &Payload) -> usize {
                     Preview::Unavailable => 0,
                 }
         }
-        Payload::Plugin(snapshot) => snapshot_bytes(snapshot),
+        Payload::Plugin(snapshot, images) => {
+            snapshot_bytes(snapshot)
+                + images.capacity() * size_of::<DocumentImage>()
+                + images
+                    .iter()
+                    .map(|image| image.rgba.capacity())
+                    .sum::<usize>()
+        }
     }
 }
 
@@ -795,16 +898,9 @@ fn snapshot_bytes(snapshot: &Snapshot) -> usize {
         Snapshot::TimedVideo(frame) => frame.as_ref().map_or(0, |frame| frame.rgba.capacity()),
         Snapshot::Audio(info) => size_of::<AudioInfo>() + info.title.capacity(),
         Snapshot::Pcm { frames, .. } => frames.capacity() * size_of::<[f32; 2]>(),
-        Snapshot::Document(blocks) => {
-            blocks.capacity() * size_of::<Block>()
-                + blocks
-                    .iter()
-                    .map(|block| {
-                        block.text.capacity()
-                            + block.runs.capacity()
-                                * size_of::<deshcmd_viewer_host::native::TextRun>()
-                    })
-                    .sum::<usize>()
+        Snapshot::Document(blocks) => document_bytes(blocks),
+        Snapshot::StyledDocument { blocks, .. } => {
+            document_bytes(blocks) + size_of::<DocumentStyle>()
         }
     }
 }

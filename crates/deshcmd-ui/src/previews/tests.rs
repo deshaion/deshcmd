@@ -432,7 +432,7 @@ fn plugin_warms_with_quick_view_closed_and_promotes_without_a_foreground_call() 
     });
     previews.update_quick(Some(&file), &[], true, &[]);
     assert!(
-        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks)) if blocks[0].text == "warm")
+        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks, _, _)) if blocks[0].text == "warm")
     );
     assert!(calls.try_recv().is_err());
 
@@ -458,7 +458,7 @@ fn plugin_warms_with_quick_view_closed_and_promotes_without_a_foreground_call() 
     assert!(!calls.recv_timeout(TIMEOUT).unwrap());
     wait_for(|| {
         previews.update_quick(Some(&file), &[], true, &[]);
-        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks)) if blocks[0].text == "foreground")
+        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks, _, _)) if blocks[0].text == "foreground")
     });
 
     previews.set_providers(HashMap::new());
@@ -545,7 +545,7 @@ fn foreground_only_plugin_does_not_predict_and_old_work_is_cancelled_on_replacem
     finish.send(Ok(document("stale provider"))).unwrap();
     wait_for(|| {
         previews.update_quick(Some(&file), &[], true, &[]);
-        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks)) if blocks[0].text == "new provider")
+        matches!(previews.get(&file, QUICK_PIXELS), Some(CachedPreview::Document(blocks, _, _)) if blocks[0].text == "new provider")
     });
 }
 

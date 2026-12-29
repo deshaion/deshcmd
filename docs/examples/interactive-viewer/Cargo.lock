@@ -11,11 +11,11 @@ dependencies = [
 
 [[package]]
 name = "deshcmd-viewer-abi"
-version = "0.3.2"
+version = "0.3.3"
 
 [[package]]
 name = "deshcmd-viewer-sdk"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "deshcmd-viewer-abi",
 ]

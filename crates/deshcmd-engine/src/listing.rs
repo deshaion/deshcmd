@@ -806,6 +806,43 @@ pub(crate) fn open_regular_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+pub(crate) fn decode_preview_image(
+    file: File,
+    path: &Path,
+    pixels: u32,
+    allow_upscale: bool,
+    cancel: &crate::read_pool::Cancellation,
+) -> io::Result<Preview> {
+    let mut reader = image::ImageReader::new(io::BufReader::new(file));
+    if let Ok(format) = image::ImageFormat::from_path(path) {
+        reader.set_format(format);
+    }
+    let mut reader = reader.with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(12_000);
+    limits.max_image_height = Some(12_000);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    cancel.check()?;
+    let decoded = reader.decode().map_err(io::Error::other)?;
+    cancel.check()?;
+    let original_size = [decoded.width(), decoded.height()];
+    let pixels = if allow_upscale {
+        pixels
+    } else {
+        pixels.min(decoded.width().max(decoded.height()))
+    };
+    let thumbnail = decoded.thumbnail(pixels, pixels);
+    drop(decoded);
+    cancel.check()?;
+    let image = thumbnail.into_rgba8();
+    Ok(Preview::Image {
+        size: [image.width() as usize, image.height() as usize],
+        original_size,
+        rgba: image.into_raw(),
+    })
+}
+
 pub fn preview_cancellable(
     path: &Path,
     kind: Kind,
@@ -816,29 +853,7 @@ pub fn preview_cancellable(
         cancel.check()?;
         let file = open_regular_file(path)?;
         if kind == Kind::Image {
-            let mut reader = image::ImageReader::new(io::BufReader::new(file));
-            if let Ok(format) = image::ImageFormat::from_path(path) {
-                reader.set_format(format);
-            }
-            let mut reader = reader.with_guessed_format()?;
-            let mut limits = image::Limits::default();
-            limits.max_image_width = Some(12_000);
-            limits.max_image_height = Some(12_000);
-            limits.max_alloc = Some(128 * 1024 * 1024);
-            reader.limits(limits);
-            cancel.check()?;
-            let decoded = reader.decode().map_err(io::Error::other)?;
-            cancel.check()?;
-            let original_size = [decoded.width(), decoded.height()];
-            let thumbnail = decoded.thumbnail(pixels, pixels);
-            drop(decoded);
-            cancel.check()?;
-            let image = thumbnail.into_rgba8();
-            return Ok(Preview::Image {
-                size: [image.width() as usize, image.height() as usize],
-                original_size,
-                rgba: image.into_raw(),
-            });
+            return decode_preview_image(file, path, pixels, true, cancel);
         }
 
         let mut file = file.take(TEXT_PREVIEW_BYTES);

@@ -128,6 +128,21 @@ fn opens_independently_built_cdylib_and_validates_calls() {
             text: "warmed".into(),
         }]))
     );
+    request.revision = 8;
+    let Snapshot::StyledDocument { style, blocks } = viewer.prepare(&request).unwrap() else {
+        panic!("expected a styled document");
+    };
+    assert_eq!(style.font_size, Some(18));
+    assert_eq!(style.margins, Some([6, 9]));
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].text, "styled");
+    let style_len = r#"{"version":1,"font_size":18,"margins":[6,9]}"#.len();
+    request.max_bytes =
+        2 * abi::DOCUMENT_BLOCK_BYTES + (style_len + size_of::<TextRun>() + "styled".len()) as u64;
+    assert!(viewer.prepare(&request).is_ok());
+    request.max_bytes -= 1;
+    assert_eq!(viewer.prepare(&request), Err(PreviewError::Limit));
+    request.revision = 0;
     request.max_bytes = 1;
     assert_eq!(viewer.prepare(&request), Err(PreviewError::Limit));
     request.max_bytes = 4096;

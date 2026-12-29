@@ -2,7 +2,8 @@
 use super::{Audio, Key, audio::Clip, plugins};
 use deshcmd_engine::read_pool::ReadPool;
 use deshcmd_viewer_host::native::{
-    AudioInfo, Block, Control, Interaction, Snapshot, ViewerEvent, ViewerSession, abi,
+    AudioInfo, Block, Control, DocumentStyle, Interaction, Snapshot, ViewerEvent, ViewerSession,
+    abi,
 };
 use eframe::egui::{self, Id, Key as Input, TextureHandle, Ui, Vec2, vec2};
 use std::{
@@ -17,7 +18,7 @@ pub(crate) struct Frame {
 }
 
 enum Content {
-    Document(Vec<Block>),
+    Document(Vec<Block>, Option<Box<DocumentStyle>>),
     Image(TextureHandle, Vec2),
     Media(AudioInfo, Option<Clip>, Vec<abi::ControlValue>),
 }
@@ -38,7 +39,8 @@ impl Frame {
         content: Snapshot,
     ) -> Option<Arc<Self>> {
         let content = match content {
-            Snapshot::Document(blocks) => Content::Document(blocks),
+            Snapshot::Document(blocks) => Content::Document(blocks, None),
+            Snapshot::StyledDocument { blocks, style } => Content::Document(blocks, Some(style)),
             Snapshot::Surface {
                 width,
                 height,
@@ -366,12 +368,20 @@ impl Interactive {
         }
         active.text = None;
         match &frame.content {
-            Content::Document(blocks) => {
+            Content::Document(blocks, style) => {
                 let scroll = egui::ScrollArea::vertical()
                     .id_salt(id)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        crate::text_preview::show_document(ui, id.with("document"), blocks)
+                        crate::text_preview::show_document(
+                            ui,
+                            id.with("document"),
+                            blocks,
+                            &[],
+                            false,
+                            style.as_deref().unwrap_or(&Default::default()),
+                        )
+                        .0
                     });
                 active.scroll = Some(scroll.id);
                 active.text = Some(scroll.inner);
