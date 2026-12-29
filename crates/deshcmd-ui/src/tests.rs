@@ -5,6 +5,44 @@ use std::rc::Rc;
 
 mod filter_panel;
 
+/// Build a standalone plugin against this checkout after the host has started.
+/// Its path dependencies inherit the workspace version, so resolve them in the
+/// fixture directory and leave the source checkout untouched.
+pub(crate) fn build_viewer_example(root: &std::path::Path, source: &std::path::Path) -> PathBuf {
+    use std::{fs, process::Command as Cargo};
+
+    let build = root.join("build");
+    fs::create_dir_all(build.join("src")).unwrap();
+    let sdk = source.join("../../../crates/deshcmd-viewer-sdk");
+    let manifest = fs::read_to_string(source.join("Cargo.toml"))
+        .unwrap()
+        .replace(
+            "\"../../../crates/deshcmd-viewer-sdk\"",
+            &serde_json::to_string(&sdk).unwrap(),
+        );
+    fs::write(build.join("Cargo.toml"), manifest).unwrap();
+    fs::copy(source.join("src/lib.rs"), build.join("src/lib.rs")).unwrap();
+
+    let target = deshcmd_viewer_host::TARGET;
+    let target_dir = build.join("target");
+    let run = |args: &[&str]| {
+        let output = Cargo::new(env!("CARGO"))
+            .current_dir(&build)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cargo {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(&["generate-lockfile", "--offline"]);
+    run(&["build", "--offline", "--locked", "--target", target]);
+    target_dir.join(target).join("debug")
+}
+
 #[derive(Default)]
 pub(super) struct DesktopState {
     supports_updates: bool,

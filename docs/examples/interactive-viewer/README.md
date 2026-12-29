@@ -7,7 +7,7 @@ interval. DeshCmd handles input focus, graphics, worker scheduling, and cleanup.
 
 ## Build and install
 
-1. Use Rust 1.95 or later. Run `cargo build --release --locked --manifest-path docs/examples/interactive-viewer/Cargo.toml` from the checkout. This standalone Cargo project depends only on the [SDK](../../../crates/deshcmd-viewer-sdk/src/lib.rs) and its ABI crate. You can copy the project outside the checkout and point its SDK path at a matching DeshCmd source checkout.
+1. Use Rust 1.95 or later. Run `cargo build --release --offline --manifest-path docs/examples/interactive-viewer/Cargo.toml` from the checkout. This standalone Cargo project depends only on the [SDK](../../../crates/deshcmd-viewer-sdk/src/lib.rs) and its ABI crate. You can copy the project outside the checkout and point its SDK path at a matching DeshCmd source checkout.
 2. Create a folder named `dev.deshhub.deshcmd.byteplot`. Put [plugin.json](plugin.json) and the matching library from this project's `target/release/` inside. Linux uses `libbyte_plot.so`, macOS uses `libbyte_plot.dylib`, and Windows uses `byte_plot.dll`. Distribute that folder to users on the same target. The [sample file](sample.qvplot) can go anywhere outside the package.
 3. In a DeshCmd build supporting ABI v1.5, open **Settings → Quick View → Plugins → Plugin folders**. Copy the package folder under a listed root. Choose **Rescan**, enable the trusted package, and save. Approval covers the package location and contents. Restart to replace a library already loaded in this process.
 4. Select the sample and press **F3**. Click or drag over the plot, use the slider or arrow buttons, try **Auto advance**, then select **View → Details**. Navigate away and return to see the original static snapshot.

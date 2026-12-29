@@ -326,57 +326,20 @@ mod tests {
         use std::{
             fs,
             path::Path,
-            process::Command as Process,
             time::{Duration, Instant},
         };
 
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().canonicalize().unwrap();
-        let build = root.join("build");
-        fs::create_dir_all(build.join("src")).unwrap();
-        let sdk = Path::new(env!("CARGO_MANIFEST_DIR")).join("../deshcmd-viewer-sdk");
-        let manifest = include_str!("../../../../docs/examples/quick-viewer-plugin/Cargo.toml")
-            .replace(
-                "\"../../../crates/deshcmd-viewer-sdk\"",
-                &serde_json::to_string(&sdk).unwrap(),
-            );
-        fs::write(build.join("Cargo.toml"), manifest).unwrap();
-        fs::write(
-            build.join("src/lib.rs"),
-            include_str!("../../../../docs/examples/quick-viewer-plugin/src/lib.rs"),
-        )
-        .unwrap();
-        let output = Process::new(env!("CARGO"))
-            .args([
-                "build",
-                "--offline",
-                "--target",
-                deshcmd_viewer_host::TARGET,
-            ])
-            .arg("--target-dir")
-            .arg(build.join("target"))
-            .current_dir(&build)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/quick-viewer-plugin");
+        let binaries = crate::tests::build_viewer_example(&root, &source);
 
         let plugins = root.join("plugins");
         let package_dir = plugins.join("org.deshcmd.example");
         fs::create_dir_all(&package_dir).unwrap();
         let binary = "libquick_viewer_example.so";
-        fs::copy(
-            build
-                .join("target")
-                .join(deshcmd_viewer_host::TARGET)
-                .join("debug")
-                .join(binary),
-            package_dir.join(binary),
-        )
-        .unwrap();
+        fs::copy(binaries.join(binary), package_dir.join(binary)).unwrap();
         let mut manifest: serde_json::Value = serde_json::from_str(include_str!(
             "../../../../docs/examples/quick-viewer-plugin/plugin.json"
         ))

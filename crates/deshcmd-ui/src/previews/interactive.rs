@@ -656,7 +656,7 @@ mod tests {
         tests::{TestDesktop, frame_contains, settle},
     };
     use eframe::App as _;
-    use std::{collections::HashMap, fs, path::Path, process::Command as Process};
+    use std::{collections::HashMap, fs, path::Path};
 
     #[test]
     fn canvas_maps_clicks_to_source_pixels_only_when_subscribed() {
@@ -709,25 +709,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let source =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/interactive-viewer");
-        let target = deshcmd_viewer_host::TARGET;
-        let build = Process::new(env!("CARGO"))
-            .current_dir(&source)
-            .args([
-                "build",
-                "--locked",
-                "--offline",
-                "--target",
-                target,
-                "--target-dir",
-            ])
-            .arg(root.path().join("build"))
-            .output()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
+        let binaries = crate::tests::build_viewer_example(root.path(), &source);
 
         let files = root.path().join("files");
         let plugins = root.path().join("plugins");
@@ -752,15 +734,7 @@ mod tests {
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         );
-        fs::copy(
-            root.path()
-                .join("build")
-                .join(target)
-                .join("debug")
-                .join(&library),
-            package.join(&library),
-        )
-        .unwrap();
+        fs::copy(binaries.join(&library), package.join(&library)).unwrap();
         fs::copy(source.join("plugin.json"), package.join("plugin.json")).unwrap();
         let catalog = deshcmd_viewer_host::Catalog::scan(&[plugins]);
         assert!(catalog.registry(|_| false).resolve(&path, None).is_none());
