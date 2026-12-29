@@ -599,3 +599,84 @@ fn promotes_a_prefetched_first_page_without_opening_a_session() {
     assert!(builtin.try_recv().is_err());
     assert!(!previews.pages.has_worker());
 }
+
+#[test]
+fn vault_banner_grants_access_for_one_preview_and_settings_revoke_access() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(vault.join(".obsidian")).unwrap();
+    std::fs::create_dir(vault.join("notes")).unwrap();
+    std::fs::write(vault.join("chart.png"), crate::tests::PREVIEW_TEST_PNG).unwrap();
+    let mut file = plugin_entry();
+    file.path = vault.join("notes/guide.md");
+    std::fs::write(&file.path, "![[chart.png]]").unwrap();
+    let (mut previews, _) = gated_previews();
+    let ctx = previews.ctx.clone();
+    let key = previews.quick_key(&file);
+    previews.cached.insert(
+        key,
+        CachedPreview::Document(
+            vec![Block {
+                kind: BlockKind::Image("wiki:chart.png".into()),
+                text: "chart.png".into(),
+                runs: Vec::new(),
+            }],
+            Vec::new(),
+            None,
+        ),
+    );
+    let draw = |previews: &mut Previews, events| {
+        previews.update_quick(Some(&file), &[], true, &[]);
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                previews.image_access_banner(ui, &file);
+            },
+        );
+        frame.textures_delta.clear();
+        frame
+            .shapes
+            .into_iter()
+            .find_map(|shape| match shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Allow once" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+    };
+    wait_for(|| draw(&mut previews, vec![]).is_some());
+    assert!(previews.document_images(&[]).is_empty());
+    let pos = draw(&mut previews, vec![]).unwrap();
+    for pressed in [true, false] {
+        draw(
+            &mut previews,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    wait_for(|| {
+        draw(&mut previews, vec![]);
+        previews.document_images(&[]).len() == 1
+    });
+    assert!(previews.image_directories.is_empty());
+    previews.update_quick(None, &[], false, &[]);
+    assert!(previews.document_images(&[]).is_empty());
+    wait_for(|| draw(&mut previews, vec![]).is_some());
+    previews.set_image_directories([(vault.clone(), true)].into());
+    wait_for(|| {
+        assert!(draw(&mut previews, vec![]).is_none());
+        previews.document_images(&[]).len() == 1
+    });
+    previews.set_image_directories([(vault, false)].into());
+    assert!(previews.document_images(&[]).is_empty());
+}

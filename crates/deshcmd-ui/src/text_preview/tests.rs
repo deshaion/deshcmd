@@ -781,3 +781,196 @@ fn markdown_background_covers_scrolled_viewport() {
             if rect.fill == Color32::from_gray(57) && rect.rect.contains_rect(viewport))
     }));
 }
+
+#[test]
+fn document_paints_math_and_copies_latex_source() {
+    use deshcmd_viewer_host::native::{Block, BlockKind, TextRun, abi};
+
+    let inline = r"$x^2$";
+    let display = r"$$\frac{1}{2}$$";
+    let prefix = "Café ";
+    let blocks = [
+        Block {
+            kind: BlockKind::Paragraph,
+            text: format!("{prefix}{inline} after"),
+            runs: vec![TextRun {
+                start: prefix.len() as u32,
+                end: (prefix.len() + inline.len()) as u32,
+                styles: abi::INLINE_MATH,
+            }],
+        },
+        Block {
+            kind: BlockKind::Paragraph,
+            text: display.into(),
+            runs: vec![TextRun {
+                start: 0,
+                end: display.len() as u32,
+                styles: abi::DISPLAY_MATH,
+            }],
+        },
+    ];
+    let ctx = egui::Context::default();
+    let id = Id::unique("math preview");
+    let render = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(160., 240.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                show_document(ui, id, &blocks, &[], false, &reading_style());
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let equations = loop {
+        let frame = render(vec![]);
+        let equations: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() => {
+                    Some(mesh.calc_bounds())
+                }
+                _ => None,
+            })
+            .collect();
+        if equations.len() == 2 {
+            break equations;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both equations should be painted"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    assert!(equations[0].bottom() < equations[1].top());
+    assert!((equations[1].center().x - 80.).abs() <= 2.);
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    render(vec![egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }]);
+    let copied = render(vec![egui::Event::Copy]);
+    let expected = format!("{prefix}{inline} after\n\n{display}");
+    assert!(copied.platform_output.commands.iter().any(|command| {
+        matches!(command, egui::OutputCommand::CopyText(text) if text == &expected)
+    }));
+}
+
+#[test]
+fn math_at_end_of_list_item_keeps_the_following_separator() {
+    use deshcmd_viewer_host::native::{Block, BlockKind, TextRun, abi};
+
+    let parent = "• Value $x$";
+    let nested = "    • Nested";
+    let blocks = [
+        Block {
+            kind: BlockKind::ListLine,
+            text: parent.into(),
+            runs: vec![TextRun {
+                start: (parent.len() - "$x$".len()) as u32,
+                end: parent.len() as u32,
+                styles: abi::INLINE_MATH,
+            }],
+        },
+        Block {
+            kind: BlockKind::ListLine,
+            text: nested.into(),
+            runs: vec![],
+        },
+    ];
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let style = reading_style();
+    loop {
+        let mut checked = false;
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let layout = document_layout(ui, &blocks, &[], false, &style);
+            if let [equation] = layout.equations.as_slice() {
+                let section = &layout.job.sections[equation.section];
+                assert_eq!(
+                    &layout.job.text[section.byte_range.start.0..section.byte_range.end.0],
+                    "$x$"
+                );
+                let mut job = layout.job.clone();
+                let width = 120.;
+                let mut placements =
+                    math::substitute(ui, &mut job, &layout.job.text, &layout.equations, width);
+                let lists: Vec<_> = layout
+                    .lists
+                    .iter()
+                    .map(|list| ListLayout {
+                        bytes: math::translated_byte(&placements, list.bytes.start)
+                            ..math::translated_byte(&placements, list.bytes.end),
+                        prefix_end: math::translated_byte(&placements, list.prefix_end),
+                    })
+                    .collect();
+                let galley = layout_document(ui, &job, &lists, width, 16.);
+                let restored = math::restore(galley, &layout.job, &mut placements, width).unwrap();
+                assert_eq!(restored.text(), format!("{parent}\n{nested}"));
+                assert_eq!(
+                    restored
+                        .rows
+                        .iter()
+                        .map(|row| row.text())
+                        .collect::<Vec<_>>(),
+                    [parent, nested]
+                );
+                checked = true;
+            }
+        });
+        frame.textures_delta.clear();
+        if checked {
+            break;
+        }
+        assert!(Instant::now() < deadline, "equation should be typeset");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn math_document_continues_beyond_one_worker_queue() {
+    use deshcmd_viewer_host::native::{Block, BlockKind, TextRun, abi};
+    let blocks: Vec<_> = (0..80)
+        .map(|i| {
+            let text = format!("$x_{i}$");
+            Block {
+                kind: BlockKind::Paragraph,
+                runs: vec![TextRun {
+                    start: 0,
+                    end: text.len() as u32,
+                    styles: abi::INLINE_MATH,
+                }],
+                text,
+            }
+        })
+        .collect();
+    let ctx = egui::Context::default();
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    let style = reading_style();
+    loop {
+        let mut rendered = 0;
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            rendered = document_layout(ui, &blocks, &[], false, &style)
+                .equations
+                .len();
+        });
+        frame.textures_delta.clear();
+        if rendered == blocks.len() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "rendered {rendered} of {}",
+            blocks.len()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

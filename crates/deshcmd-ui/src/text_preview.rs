@@ -12,6 +12,8 @@ use egui::text::{LayoutJob, LayoutSection};
 
 use crate::{child, loading::spinner_ready, theme::*};
 
+mod math;
+
 pub(crate) const FONT_SIZE_RANGE: std::ops::RangeInclusive<u32> = 8..=32;
 pub(crate) const SELECTION_BG: Color32 = Color32::from_rgb(49, 75, 112);
 
@@ -98,8 +100,9 @@ pub(crate) fn show_document(
         lists,
         slots,
         links,
+        equations,
     } = document_layout(ui, blocks, images, follow_links, style);
-    let mut image_job = (!slots.is_empty()).then(|| job.clone());
+    let mut rich_job = (!slots.is_empty() || !equations.is_empty()).then(|| job.clone());
     let body = document_body_font(ui, style);
     let body_size = body.size;
     let [horizontal, vertical] = style.margins.unwrap_or([12, 8]);
@@ -107,8 +110,9 @@ pub(crate) fn show_document(
         .inner_margin(egui::Margin::symmetric(horizontal as i8, vertical as i8))
         .show(ui, |ui| {
             let mut sizes = Vec::with_capacity(slots.len());
+            let mut formulas = Vec::new();
             let mut layouter = |ui: &Ui, _: &dyn egui::TextBuffer, width: f32| {
-                let Some(image_job) = &mut image_job else {
+                let Some(rich_job) = &mut rich_job else {
                     return layout_document(ui, &job, &lists, width, body_size);
                 };
                 sizes.clear();
@@ -116,10 +120,29 @@ pub(crate) fn show_document(
                     let size = slot.texture.size_vec2();
                     let scale = (width.max(1.) / size.x).min(360. / size.y).min(1.);
                     let size = size * scale;
-                    image_job.sections[slot.section].format.line_height = Some(size.y + 4.);
+                    rich_job.sections[slot.section].format.line_height = Some(size.y + 4.);
                     sizes.push(size);
                 }
-                layout_document(ui, image_job, &lists, width, body_size)
+                if equations.is_empty() {
+                    return layout_document(ui, rich_job, &lists, width, body_size);
+                }
+                let mut math_job = rich_job.clone();
+                formulas = math::substitute(ui, &mut math_job, &job.text, &equations, width);
+                let translated: Vec<_> = lists
+                    .iter()
+                    .map(|list| ListLayout {
+                        bytes: math::translated_byte(&formulas, list.bytes.start)
+                            ..math::translated_byte(&formulas, list.bytes.end),
+                        prefix_end: math::translated_byte(&formulas, list.prefix_end),
+                    })
+                    .collect();
+                let galley = layout_document(ui, &math_job, &translated, width, body_size);
+                if let Some(restored) = math::restore(galley, &job, &mut formulas, width) {
+                    restored
+                } else {
+                    formulas.clear();
+                    layout_document(ui, rich_job, &lists, width, body_size)
+                }
             };
             // Keep the image gaps and captions in the same selectable document.
             let output = show_selectable_text(ui, id, &job.text, body, false, &mut layouter);
@@ -138,6 +161,7 @@ pub(crate) fn show_document(
                     );
                 }
             }
+            math::paint(&painter, output.galley_pos, &formulas);
             if links.is_empty() {
                 return None;
             }
@@ -220,6 +244,7 @@ struct DocumentLayout<'a> {
     lists: Vec<ListLayout>,
     slots: Vec<ImageSlot<'a>>,
     links: Vec<LinkLayout>,
+    equations: Vec<math::Slot>,
 }
 
 fn document_layout<'a>(
@@ -232,7 +257,9 @@ fn document_layout<'a>(
     use deshcmd_viewer_host::native::abi::{
         HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, LINK, LINK_TARGET, QUOTE, RULE,
     };
-    use deshcmd_viewer_host::native::{BlockKind, EMPHASIS, INLINE_CODE, STRIKETHROUGH, STRONG};
+    use deshcmd_viewer_host::native::{
+        BlockKind, DISPLAY_MATH, EMPHASIS, INLINE_CODE, INLINE_MATH, STRIKETHROUGH, STRONG,
+    };
     use egui::TextStyle;
 
     let body = document_body_font(ui, style);
@@ -250,6 +277,8 @@ fn document_layout<'a>(
     let mut lists = Vec::new();
     let mut links = Vec::new();
     let mut counted = (0, 0);
+    let mut equations = Vec::new();
+    let mut math_budget = math::Budget::default();
     let mut slots = Vec::with_capacity(images.len());
     let mut images = images.iter().peekable();
     let format = |font_id| egui::TextFormat {
@@ -259,10 +288,12 @@ fn document_layout<'a>(
     };
     for (index, block) in blocks.iter().enumerate() {
         if index > 0 {
-            job.append(
+            append_document_section(
+                &mut job,
                 block_separator(&blocks[index - 1], block, style),
-                0.,
                 format(body.clone()),
+                &equations,
+                false,
             );
         }
         if images.peek().is_some_and(|image| image.block == index)
@@ -340,19 +371,39 @@ fn document_layout<'a>(
             job.append("• ", 0., marker_format.clone());
         }
         let text_start = job.text.len();
-        let mut append = |range: Range<usize>, style: &egui::TextFormat| {
+        let mut append = |range: Range<usize>, style: &egui::TextFormat, math_flags: u32| {
             let split = marker_end.clamp(range.start, range.end);
             if range.start < split {
                 job.append(&block.text[range.start..split], 0., marker_format.clone());
             }
             if split < range.end {
-                job.append(&block.text[split..range.end], 0., style.clone());
+                let text = &block.text[split..range.end];
+                let mut equation_slot = false;
+                if math_flags != 0 && split == range.start {
+                    let display = math_flags & DISPLAY_MATH != 0;
+                    if let Some(equation) = math::get(
+                        &mut math_budget,
+                        ui,
+                        text,
+                        display,
+                        &style.font_id,
+                        style.color,
+                    ) {
+                        equation_slot = true;
+                        equations.push(math::Slot {
+                            section: job.sections.len(),
+                            equation,
+                            display,
+                        });
+                    }
+                }
+                append_document_section(&mut job, text, style.clone(), &equations, equation_slot);
             }
         };
         let mut start = 0;
         for run in &block.runs {
             let range = run.start as usize..run.end as usize;
-            append(start..range.start, &base);
+            append(start..range.start, &base, 0);
             let mut styled = base.clone();
             styled.italics = run.styles & EMPHASIS != 0;
             if run.styles & (QUOTE | RULE) != 0 && block.kind == BlockKind::Paragraph {
@@ -394,9 +445,9 @@ fn document_layout<'a>(
                 styled.color = Color32::TRANSPARENT;
             }
             start = range.end;
-            append(range, &styled);
+            append(range, &styled, run.styles & (INLINE_MATH | DISPLAY_MATH));
         }
-        append(start..block.text.len(), &base);
+        append(start..block.text.len(), &base, 0);
 
         if follow_links {
             for (index, run) in block.runs.iter().enumerate() {
@@ -448,6 +499,32 @@ fn document_layout<'a>(
         lists,
         slots,
         links,
+        equations,
+    }
+}
+
+fn append_document_section(
+    job: &mut LayoutJob,
+    text: &str,
+    format: egui::TextFormat,
+    equations: &[math::Slot],
+    is_equation: bool,
+) {
+    let follows_equation = equations
+        .last()
+        .is_some_and(|slot| slot.section + 1 == job.sections.len());
+    if is_equation || follows_equation {
+        // Keep each equation in its own section, including when a block
+        // separator has the same text format as the equation.
+        let start = job.text.len();
+        job.text.push_str(text);
+        job.sections.push(LayoutSection {
+            leading_space: 0.,
+            byte_range: start.into()..job.text.len().into(),
+            format,
+        });
+    } else {
+        job.append(text, 0., format);
     }
 }
 

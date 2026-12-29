@@ -20,7 +20,10 @@ pub fn preview_document_image(
 ) -> Preview {
     let decode = || {
         cancel.check()?;
-        let (Some(parent), Some(relative)) = (document.parent(), relative_path(destination)) else {
+        let (Some(parent), Some(relative)) = (
+            document.parent(),
+            relative_path(destination.strip_prefix("wiki:").unwrap_or(destination)),
+        ) else {
             return Ok(Preview::Unavailable);
         };
         let parent = if parent.as_os_str().is_empty() {
@@ -28,17 +31,196 @@ pub fn preview_document_image(
         } else {
             parent
         };
-        let file = open_document_file(parent, &relative)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
-            return Ok(Preview::Unavailable);
-        }
-        decode_preview_image(file, &relative, pixels, false, cancel)
+        decode_relative(parent, &relative, pixels, cancel)
     };
     decode().unwrap_or(Preview::Unavailable)
 }
 
+fn decode_relative(
+    parent: &Path,
+    relative: &Path,
+    pixels: u32,
+    cancel: &Cancellation,
+) -> io::Result<Preview> {
+    let file = open_document_file(parent, relative)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > 32 * 1024 * 1024 {
+        return Ok(Preview::Unavailable);
+    }
+    decode_preview_image(file, relative, pixels, false, cancel)
+}
+
+/// A request for access is returned before any vault-wide search or image read.
+pub enum DocumentImages {
+    Ask(PathBuf),
+    Loaded(Vec<(usize, Preview)>),
+}
+
+fn image_path(destination: &str) -> Option<(bool, PathBuf)> {
+    let wiki = destination.strip_prefix("wiki:");
+    let path = decoded_path(wiki.unwrap_or(destination), true)?;
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    matches!(
+        extension.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "tif" | "tiff"
+    )
+    .then_some((wiki.is_some(), path))
+}
+
+fn within_root(directory: &Path, target: &Path) -> Option<PathBuf> {
+    let mut relative = directory.to_owned();
+    for part in target.components() {
+        match part {
+            Component::Normal(name) => relative.push(name),
+            Component::ParentDir if relative.pop() => {}
+            _ => return None,
+        }
+    }
+    (!relative.as_os_str().is_empty()).then_some(relative)
+}
+
+/// Resolve missing image blocks for the focused document only. The nearest
+/// configured root or vault wins, so a nested restriction cannot be bypassed.
+pub fn resolve_document_images(
+    document: &Path,
+    requests: &[(usize, String)],
+    decisions: &std::collections::BTreeMap<PathBuf, bool>,
+    once: Option<&Path>,
+    pixels: u32,
+    cancel: &Cancellation,
+) -> DocumentImages {
+    use std::collections::HashMap;
+    let empty = || DocumentImages::Loaded(Vec::new());
+    let Some(parent) = document.parent() else {
+        return empty();
+    };
+    if document
+        .components()
+        .any(|part| part == Component::ParentDir)
+    {
+        return empty();
+    }
+    let requests: Vec<_> = requests
+        .iter()
+        .filter_map(|(i, dest)| {
+            let (wiki, path) = image_path(dest)?;
+            (wiki || path.components().any(|part| part == Component::ParentDir))
+                .then_some((*i, wiki, path))
+        })
+        .collect();
+    if requests.is_empty() || !parent.is_absolute() || cancel.cancelled() {
+        return empty();
+    }
+    let Some(root) = parent.ancestors().find(|dir| {
+        decisions.contains_key(*dir)
+            || dir
+                .join(".obsidian")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+    }) else {
+        return empty();
+    };
+    if root.parent().is_none() || decisions.get(root) == Some(&false) {
+        return empty();
+    }
+    // Open from the approved directory, never through an alias of that directory.
+    let Ok(canonical) = root.canonicalize() else {
+        return empty();
+    };
+    if root
+        .ancestors()
+        .any(|dir| !dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
+    {
+        return empty();
+    }
+    let Ok(directory) = parent.strip_prefix(root) else {
+        return empty();
+    };
+    if parent
+        .ancestors()
+        .take_while(|dir| *dir != root)
+        .any(|dir| !dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
+    {
+        return empty();
+    }
+    let mut targets = Vec::new();
+    let mut search = HashMap::new();
+    for (index, wiki, path) in requests {
+        if wiki && !path.components().any(|part| part == Component::ParentDir) {
+            search.insert(path.clone(), None);
+            targets.push((index, true, path));
+        } else if let Some(relative) = within_root(directory, &path) {
+            targets.push((index, false, relative));
+        }
+    }
+    if targets.is_empty() {
+        return empty();
+    }
+    if once != Some(root) && decisions.get(root) != Some(&true) {
+        return DocumentImages::Ask(root.to_owned());
+    }
+    if !search.is_empty() {
+        // One bounded walk for all missing wiki embeds. Ignore hidden metadata,
+        // symlinks and ambiguous suffixes. An incomplete search cannot prove uniqueness.
+        let walk = walkdir::WalkDir::new(&canonical)
+            .follow_root_links(false)
+            .into_iter()
+            .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
+        for (visited, entry) in walk.enumerate() {
+            if cancel.cancelled() {
+                return empty();
+            }
+            let Ok(entry) = entry else {
+                search.clear();
+                break;
+            };
+            if visited >= 100_000 {
+                search.clear();
+                break;
+            }
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(relative) = entry.path().strip_prefix(&canonical) else {
+                continue;
+            };
+            for (suffix, found) in &mut search {
+                if relative.ends_with(suffix) {
+                    *found = Some(if found.is_some() {
+                        PathBuf::new()
+                    } else {
+                        relative.to_owned()
+                    });
+                }
+            }
+        }
+    }
+    let images = targets
+        .into_iter()
+        .filter_map(|(index, wiki, path)| {
+            if cancel.cancelled() {
+                return None;
+            }
+            let relative = if wiki {
+                search.get(&path)?.as_ref()?
+            } else {
+                &path
+            };
+            if relative.as_os_str().is_empty() {
+                return None;
+            }
+            let image = decode_relative(&canonical, relative, pixels, cancel).ok()?;
+            matches!(image, Preview::Image { .. }).then_some((index, image))
+        })
+        .collect();
+    DocumentImages::Loaded(images)
+}
+
 pub(crate) fn relative_path(destination: &str) -> Option<PathBuf> {
+    decoded_path(destination, false)
+}
+
+fn decoded_path(destination: &str, allow_parent: bool) -> Option<PathBuf> {
     if destination.contains(['?', '#']) || destination.len() > 4096 {
         return None;
     }
@@ -69,6 +251,7 @@ pub(crate) fn relative_path(destination: &str) -> Option<PathBuf> {
                 relative.push(name);
             }
             Component::CurDir => {}
+            Component::ParentDir if allow_parent => relative.push(".."),
             _ => return None,
         }
     }
@@ -194,6 +377,57 @@ pub(crate) fn open_document_file(_: &Path, _: &Path) -> io::Result<File> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn vault_access_requires_approval_and_resolves_unique_wiki_images() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("vault");
+        let notes = root.join("notes");
+        let pictures = root.join("pictures");
+        for dir in [&notes, &pictures, &root.join(".obsidian")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let doc = notes.join("note.md");
+        fs::write(&doc, "").unwrap();
+        let image = image::RgbaImage::new(2, 2);
+        image.save(pictures.join("a.png")).unwrap();
+        image
+            .save(root.parent().unwrap().join("outside.png"))
+            .unwrap();
+        let cancel = Cancellation::default();
+        let requests = [
+            (1, "wiki:a.png".into()),
+            (2, "../pictures/a.png".into()),
+            (3, "%2e%2e/../outside.png".into()),
+            (4, "https://example.org/a.png".into()),
+            (5, "wiki:pictures/a.png".into()),
+            (6, "../escape/outside.png".into()),
+        ];
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.parent().unwrap(), root.join("escape")).unwrap();
+        let resolve = |decisions: &std::collections::BTreeMap<PathBuf, bool>, once| {
+            resolve_document_images(&doc, &requests, decisions, once, 64, &cancel)
+        };
+        let empty = Default::default();
+        assert!(matches!(resolve(&empty, None), DocumentImages::Ask(dir) if dir == root));
+        let ids = |result| {
+            let DocumentImages::Loaded(images) = result else {
+                panic!("unexpected prompt")
+            };
+            images.into_iter().map(|(i, _)| i).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(resolve(&empty, Some(&root))), [1, 2, 5]);
+        assert!(ids(resolve(&[(root.clone(), false)].into(), None)).is_empty());
+        let allow = [(root.clone(), true)].into();
+        assert_eq!(ids(resolve(&allow, None)), [1, 2, 5]);
+        image.save(root.join("a.png")).unwrap();
+        assert_eq!(ids(resolve(&allow, None)), [2, 5]);
+        fs::remove_dir(root.join(".obsidian")).unwrap();
+        assert!(ids(resolve(&empty, None)).is_empty());
+        assert_eq!(ids(resolve(&allow, None)), [2, 5]);
+        cancel.cancel();
+        assert!(ids(resolve(&allow, None)).is_empty());
+    }
 
     #[test]
     fn loads_only_relative_raster_images_inside_the_document_directory() {

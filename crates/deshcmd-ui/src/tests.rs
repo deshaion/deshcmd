@@ -1751,7 +1751,7 @@ fn workspace_renders_tree_gallery_help_and_a_transfer_conflict() {
 }
 
 // A one-pixel RGBA PNG, independent of the system image libraries.
-const PREVIEW_TEST_PNG: &[u8] = &[
+pub(crate) const PREVIEW_TEST_PNG: &[u8] = &[
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0,
     0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 184, 147, 34, 249, 31, 0, 5,
     210, 2, 89, 77, 189, 91, 80, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,

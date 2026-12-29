@@ -252,6 +252,11 @@ impl App {
             settings.panes[Side::Right.index()].tabs.is_empty(),
         );
         let preview_cache = desktop.preview_cache_directory();
+        let mut previews = Previews::new(context.egui_ctx.clone(), preview_cache);
+        previews.image_directories = context
+            .storage
+            .and_then(|storage| eframe::get_value(storage, "document_image_directories"))
+            .unwrap_or_default();
         let ctx = context.egui_ctx.clone();
         let engine = Engine::new(home, initial, settings, move || ctx.request_repaint());
         Self {
@@ -295,7 +300,7 @@ impl App {
             dialog_revision: 0,
             startup_defaults: Some(startup_defaults),
             startup_home: None,
-            previews: Previews::new(context.egui_ctx.clone(), preview_cache),
+            previews,
             update: None,
             update_check: None,
         }
@@ -2165,6 +2170,11 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(
+            storage,
+            "document_image_directories",
+            &self.previews.image_directories,
+        );
         eframe::set_value(storage, "quick_view_plugins", &self.plugins.preferences);
         eframe::set_value(storage, "workspace", &self.engine.snapshot());
         eframe::set_value(storage, "find_templates", &self.find_files.templates);

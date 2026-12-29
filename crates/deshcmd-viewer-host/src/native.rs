@@ -6,7 +6,8 @@ pub use presentation::DocumentStyle;
 mod video;
 pub use deshcmd_viewer_abi as abi;
 pub use deshcmd_viewer_abi::{
-    EMPHASIS, INLINE_CODE, MAX_PCM_FRAMES, SEEK_AUDIO, SHOW_PAGE, STRIKETHROUGH, STRONG, TextRun,
+    DISPLAY_MATH, EMPHASIS, INLINE_CODE, INLINE_MATH, MAX_PCM_FRAMES, SEEK_AUDIO, SHOW_PAGE,
+    STRIKETHROUGH, STRONG, TextRun,
 };
 pub use interaction::{Control, Interaction};
 use libloading::Library;
@@ -689,6 +690,7 @@ impl<'a> RawRequest<'a> {
                         | abi::DOCUMENT_IMAGES
                         | abi::DOCUMENT_LINKS
                         | abi::DOCUMENT_PRESENTATION
+                        | abi::DOCUMENT_MATH
                 } else {
                     0
                 },
@@ -881,7 +883,9 @@ unsafe fn write_block(
                 | abi::QUOTE
                 | abi::RULE
                 | abi::HEADING_LEVEL_MASK
-                | abi::LINK_TARGET;
+                | abi::LINK_TARGET
+                | INLINE_MATH
+                | DISPLAY_MATH;
             let mut end = 0;
             for run in runs {
                 let level = (run.styles & abi::HEADING_LEVEL_MASK) >> abi::HEADING_LEVEL_SHIFT;
@@ -891,6 +895,12 @@ unsafe fn write_block(
                     || !text.is_char_boundary(run.end as usize)
                     || run.styles == 0
                     || run.styles & !styles != 0
+                    || (run.styles & INLINE_MATH != 0 && kind == BlockKind::Code)
+                    || (run.styles & DISPLAY_MATH != 0
+                        && (run.styles != DISPLAY_MATH
+                            || kind != BlockKind::Paragraph
+                            || run.start != 0
+                            || run.end as usize != text.len()))
                     || level > 6
                     || (level != 0 && kind != BlockKind::Heading)
                 {
@@ -1184,6 +1194,28 @@ mod tests {
             ..valid[0]
         };
         assert_eq!(validate(abi::PARAGRAPH, &[link], cost), None);
+        let inline = TextRun {
+            styles: INLINE_MATH,
+            ..valid[1]
+        };
+        assert_eq!(validate(abi::PARAGRAPH, &[inline], cost), None);
+        let display = TextRun {
+            start: 0,
+            end: text.len() as u32,
+            styles: DISPLAY_MATH,
+        };
+        assert_eq!(validate(abi::PARAGRAPH, &[display], cost), None);
+        assert_eq!(
+            validate(
+                abi::PARAGRAPH,
+                &[TextRun {
+                    start: 1,
+                    ..display
+                }],
+                cost
+            ),
+            Some(PreviewError::InvalidOutput)
+        );
         for bad in [
             TextRun {
                 start: 0,

@@ -1,5 +1,7 @@
 mod audio;
+mod image_access;
 mod interactive;
+pub(crate) use image_access::Directories;
 mod pages;
 pub(crate) mod plugins;
 
@@ -63,6 +65,7 @@ impl Key {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct DocumentImage {
     pub(crate) block: usize,
     pub(crate) texture: TextureHandle,
@@ -97,6 +100,8 @@ struct DecodedDocumentImage {
 type Pool = ReadPool<u64, Option<Payload>>;
 
 pub(crate) struct Previews {
+    pub(crate) image_directories: Directories,
+    image_access: image_access::ImageAccess,
     ctx: egui::Context,
     decoder: Arc<Decode>,
     // Keep focused requests independent of speculative decodes and Gallery thumbnails.
@@ -171,6 +176,8 @@ impl Previews {
         Self {
             ctx,
             decoder,
+            image_directories: Default::default(),
+            image_access: Default::default(),
             providers: HashMap::new(),
             plugin_generation: 0,
             plugin_refresh: 0,
@@ -317,6 +324,7 @@ impl Previews {
     pub(crate) fn update(&mut self, tab: &Tab, open: bool, page: Option<Range<usize>>) {
         let quick_tab = open.then_some(tab.id);
         if self.quick_tab != quick_tab {
+            self.image_access.clear();
             self.pages.clear(&self.ctx);
             self.interactive.clear(&self.ctx);
             self.audio.clear(&self.ctx);
@@ -402,6 +410,7 @@ impl Previews {
         let focus = current.as_ref().filter(|_| open);
         self.focus_completed_load = None;
         if self.focus.as_ref() != focus {
+            self.image_access.clear();
             self.pages.clear(&self.ctx);
             self.interactive.clear(&self.ctx);
             self.audio.clear(&self.ctx);
@@ -819,13 +828,14 @@ impl Previews {
     }
 }
 
+const MAX_IMAGES: usize = 8;
+const IMAGE_PIXELS: u32 = 512;
+
 fn document_images(
     key: &Key,
     blocks: &[Block],
     cancel: &Cancellation,
 ) -> Vec<DecodedDocumentImage> {
-    const MAX_IMAGES: usize = 8;
-    const IMAGE_PIXELS: u32 = 512;
     blocks
         .iter()
         .enumerate()

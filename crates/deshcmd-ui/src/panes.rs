@@ -1950,6 +1950,10 @@ fn show_preview(
         if let Some(notice) = previews.focus_notice() {
             ui.label(label(notice, 12., SUB));
         }
+        if matches!(preview, Some(CachedPreview::Document(..))) {
+            previews.image_access_banner(&mut ui, entry);
+        }
+        let preview = previews.quick_preview(entry);
         let preview_started = previews.focus_started();
         let plugin_generation = previews.focus_plugin_generation();
         match preview {
@@ -2011,7 +2015,7 @@ fn show_preview(
                             ui,
                             id,
                             blocks,
-                            images,
+                            previews.document_images(images),
                             entry.archive.is_none(),
                             style.as_deref().unwrap_or(&Default::default()),
                         )
