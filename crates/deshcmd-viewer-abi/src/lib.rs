@@ -24,6 +24,8 @@ pub const DOCUMENT_LINKS: u64 = 256;
 /// Allows one v1 presentation record before the first document block.
 /// See deshcmd_viewer_v1.h for the optional fields and their limits.
 pub const DOCUMENT_PRESENTATION: u64 = 512;
+/// Host request capability for TeX math runs in document blocks.
+pub const DOCUMENT_MATH: u64 = 1 << 10;
 pub const PRESENTATION: u32 = 1 << 12;
 pub const MAX_PRESENTATION_BYTES: usize = 2048;
 pub const SURFACE: u64 = 2;
@@ -94,6 +96,10 @@ pub const HEADING_LEVEL_SHIFT: u32 = 8;
 pub const HEADING_LEVEL_MASK: u32 = 7 << HEADING_LEVEL_SHIFT;
 /// A visible destination after its LINK-styled label and the literal separator " (".
 pub const LINK_TARGET: u32 = 1 << 11;
+/// One inline TeX expression, including its dollar delimiters.
+pub const INLINE_MATH: u32 = 1 << 13;
+/// One display TeX expression with double dollar delimiters, covering a paragraph.
+pub const DISPLAY_MATH: u32 = 1 << 14;
 pub const ACTION: u32 = 1;
 pub const RESIZE: u32 = 2;
 pub const TICK: u32 = 3;

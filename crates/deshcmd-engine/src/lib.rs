@@ -1,7 +1,9 @@
 mod archives;
 mod changes;
 mod document_image;
-pub use document_image::{is_local_document_link, preview_document_image};
+pub use document_image::{
+    DocumentImages, is_local_document_link, preview_document_image, resolve_document_images,
+};
 mod custom_commands;
 mod listing;
 pub mod multi_rename;

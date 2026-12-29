@@ -48,6 +48,7 @@ enum Page {
     Interface,
     Panels,
     TextPreview,
+    ImageDirectories,
     Plugins,
     Navigation,
     Operations,
@@ -66,6 +67,7 @@ impl Page {
             Self::Interface => "Interface",
             Self::Panels => "Panels",
             Self::Plugins => "Plugins",
+            Self::ImageDirectories => "Trusted directories",
             Self::TextPreview => "Text Preview",
             Self::Navigation => "Navigation",
             Self::Operations => "Queue",
@@ -81,6 +83,7 @@ impl Page {
 }
 
 pub(crate) struct Preferences {
+    image_directories: crate::previews::Directories,
     workspace: Settings,
     directory_tree: bool,
     persistent_inline_filters: [bool; 2],
@@ -103,7 +106,10 @@ impl Preferences {
         ui.spacing_mut().interact_size.y = 21.;
         for (group, pages) in [
             ("Appearance", &[Page::Interface, Page::Panels][..]),
-            ("Quick View", &[Page::TextPreview, Page::Plugins][..]),
+            (
+                "Quick View",
+                &[Page::TextPreview, Page::ImageDirectories, Page::Plugins][..],
+            ),
             ("Workspace", &[Page::Navigation][..]),
             (
                 "File operations",
@@ -138,6 +144,22 @@ impl Preferences {
     fn page(&mut self, ui: &mut Ui, plugins: &mut plugins::Plugins) {
         ui.heading(self.page.title());
         match self.page {
+            Page::ImageDirectories => {
+                ui.label("Image access for documents in each directory and its subfolders");
+                self.image_directories.retain(|path, allowed| {
+                    ui.push_id(path, |ui| {
+                        ui.separator();
+                        ui.add(egui::Label::new(path.display().to_string()).wrap());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(allowed, true, "Allowed");
+                            ui.selectable_value(allowed, false, "Restricted");
+                            !ui.button("Remove").clicked()
+                        })
+                        .inner
+                    })
+                    .inner
+                });
+            }
             Page::Plugins => plugins.show(ui, &mut self.plugins),
             Page::OpenWith => self.open_with.table(ui, &self.workspace.open_with_commands),
             Page::Commands => self
@@ -313,6 +335,7 @@ impl Preferences {
 impl App {
     pub(crate) fn open_settings(&mut self, ctx: &egui::Context) {
         self.preferences = Some(Preferences {
+            image_directories: self.previews.image_directories.clone(),
             workspace: self.engine.settings.clone(),
             directory_tree: self.interface.tree,
             persistent_inline_filters: self.persistent_inline_filters(),
@@ -392,7 +415,19 @@ impl App {
                                     .id_salt(("settings-page", preferences.page.title()))
                                     .max_height(height)
                                     .auto_shrink([false, false])
-                                    .show(ui, |ui| preferences.page(ui, &mut self.plugins));
+                                    .show(ui, |ui| {
+                                        preferences.page(ui, &mut self.plugins);
+                                        if preferences.page == Page::ImageDirectories
+                                            && ui.button("Add directory…").clicked()
+                                            && let Some(path) = self.desktop.pick_directory(
+                                                &self.engine.home,
+                                                "Allow local images within directory",
+                                            )
+                                            && path.parent().is_some()
+                                        {
+                                            preferences.image_directories.insert(path, true);
+                                        }
+                                    });
                             }
                         },
                     );
@@ -485,6 +520,8 @@ impl App {
         self.interface.show_places = preferences.show_places;
         self.interface.show_bottom_bar = preferences.show_bottom_bar;
         self.interface.alternate_columns = preferences.alternate_columns;
+        self.previews
+            .set_image_directories(preferences.image_directories.clone());
         self.interface.text_preview_style = preferences.text_preview_style;
         if self.plugins.preferences != preferences.plugins {
             self.plugins.preferences.clone_from(&preferences.plugins);

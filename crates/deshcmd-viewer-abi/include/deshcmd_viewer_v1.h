@@ -16,6 +16,7 @@ extern "C" {
 #define DV_DOCUMENT_IMAGES UINT64_C(128)
 /* Host request capability for document link destinations. */
 #define DV_DOCUMENT_LINKS UINT64_C(256)
+#define DV_DOCUMENT_MATH UINT64_C(1024)
 /* When advertised, a viewer may send one presentation before its document.
  * Call styled_block with DV_PARAGRAPH, a UTF-8 JSON object (<= 2048 bytes),
  * and one DV_PRESENTATION run spanning the entire object. Normal document
@@ -89,6 +90,8 @@ enum { DV_EMPHASIS = 1, DV_STRONG = 2, DV_INLINE_CODE = 4, DV_STRIKETHROUGH = 8,
 enum { DV_HEADING_LEVEL_SHIFT = 8, DV_HEADING_LEVEL_MASK = 7 << DV_HEADING_LEVEL_SHIFT };
 /* Visible destination after its DV_LINK-styled label and the separator " (". */
 enum { DV_LINK_TARGET = 1 << 11 };
+/* TeX source with dollar delimiters. Display math covers a whole paragraph. */
+enum { DV_INLINE_MATH = 1 << 13, DV_DISPLAY_MATH = 1 << 14 };
 enum { DV_ACTION = 1, DV_RESIZE, DV_TICK };
 
 typedef struct {
