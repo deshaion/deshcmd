@@ -33,6 +33,13 @@ impl Viewer for Fixture {
                 let size = size + u64::from(request.revision() == 7);
                 out.block(Block::Paragraph, &"x".repeat(size as usize))
             }
+            8 => {
+                if request.views() & abi::DOCUMENT_PRESENTATION == 0 {
+                    return Err(Failure::Unsupported);
+                }
+                out.document_style(r#"{"version":1,"font_size":18,"margins":[6,9]}"#)?;
+                out.block(Block::Paragraph, "styled")
+            }
             _ => {
                 let path = request.path()?;
                 let name = path.file_name().ok_or(Failure::Error)?;

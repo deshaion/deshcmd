@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::time::{Instant, SystemTime};
 
 use deshcmd_engine::{Entry, TextPreviewReader, TextPreviewWindow, read_pool::Cancellation};
+use deshcmd_viewer_host::native::DocumentStyle;
 use eframe::egui::{self, Color32, FontId, Id, Rect, Sense, TextEdit, Ui, pos2, vec2};
 use egui::text::{LayoutJob, LayoutSection};
 
@@ -13,6 +14,10 @@ use crate::{child, loading::spinner_ready, theme::*};
 
 pub(crate) const FONT_SIZE_RANGE: std::ops::RangeInclusive<u32> = 8..=32;
 pub(crate) const SELECTION_BG: Color32 = Color32::from_rgb(49, 75, 112);
+
+fn rgb([red, green, blue]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(red, green, blue)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -72,21 +77,137 @@ pub(crate) fn show_text(
             if style.wrap { width } else { f32::INFINITY },
         )
     };
-    show_selectable_text(ui, id, text, font.clone(), visible_only, &mut layouter)
+    show_selectable_text(ui, id, text, font.clone(), visible_only, &mut layouter);
+    id
 }
 
 pub(crate) fn show_document(
     ui: &mut Ui,
     id: Id,
     blocks: &[deshcmd_viewer_host::native::Block],
-) -> Id {
-    let (job, lists) = document_layout(ui, blocks);
-    let body = egui::TextStyle::Body.resolve(ui.style());
-    let mut layouter = |ui: &Ui, _: &dyn egui::TextBuffer, width: f32| {
-        layout_document(ui, &job, &lists, width, body.size)
+    images: &[crate::previews::DocumentImage],
+    follow_links: bool,
+    style: &DocumentStyle,
+) -> (Id, Option<String>) {
+    if let Some(background) = style.background {
+        ui.painter()
+            .rect_filled(ui.clip_rect(), 0., rgb(background));
+    }
+    let DocumentLayout {
+        job,
+        lists,
+        slots,
+        links,
+    } = document_layout(ui, blocks, images, follow_links, style);
+    let mut image_job = (!slots.is_empty()).then(|| job.clone());
+    let body = document_body_font(ui, style);
+    let body_size = body.size;
+    let [horizontal, vertical] = style.margins.unwrap_or([12, 8]);
+    let open = egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(horizontal as i8, vertical as i8))
+        .show(ui, |ui| {
+            let mut sizes = Vec::with_capacity(slots.len());
+            let mut layouter = |ui: &Ui, _: &dyn egui::TextBuffer, width: f32| {
+                let Some(image_job) = &mut image_job else {
+                    return layout_document(ui, &job, &lists, width, body_size);
+                };
+                sizes.clear();
+                for slot in &slots {
+                    let size = slot.texture.size_vec2();
+                    let scale = (width.max(1.) / size.x).min(360. / size.y).min(1.);
+                    let size = size * scale;
+                    image_job.sections[slot.section].format.line_height = Some(size.y + 4.);
+                    sizes.push(size);
+                }
+                layout_document(ui, image_job, &lists, width, body_size)
+            };
+            // Keep the image gaps and captions in the same selectable document.
+            let output = show_selectable_text(ui, id, &job.text, body, false, &mut layouter);
+            let painter = ui.painter().with_clip_rect(output.text_clip_rect);
+            for (slot, size) in slots.iter().zip(sizes) {
+                let row = output
+                    .galley
+                    .pos_from_cursor(egui::text::CCursor::new(slot.character));
+                let rect = Rect::from_min_size(output.galley_pos + vec2(0., row.top()), size);
+                if output.text_clip_rect.intersects(rect) {
+                    painter.image(
+                        slot.texture.id(),
+                        rect,
+                        Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                }
+            }
+            if links.is_empty() {
+                return None;
+            }
+            let hovered = output
+                .response
+                .hovered()
+                .then(|| ui.input(|input| input.pointer.hover_pos()))
+                .flatten()
+                .filter(|position| output.text_clip_rect.contains(*position))
+                .and_then(|position| character_at(&output.galley, position - output.galley_pos))
+                .and_then(|character| link_at(&job.text, &links, character));
+            if hovered.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if output.response.clicked() {
+                return hovered.map(str::to_owned);
+            }
+            if output.response.has_focus()
+                && let Some(cursor) = output.cursor_range.filter(|cursor| cursor.is_empty())
+                && let Some(destination) = link_at(&job.text, &links, cursor.primary.index.0)
+                && ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                })
+            {
+                return Some(destination.to_owned());
+            }
+            None
+        })
+        .inner;
+    (id, open)
+}
+
+fn character_at(galley: &egui::Galley, position: egui::Vec2) -> Option<usize> {
+    let cursor = galley.cursor_from_pos(position);
+    let layout = galley.layout_from_cursor(cursor);
+    let row = galley.rows.get(layout.row)?;
+    if !row.rect().contains(position.to_pos2()) {
+        return None;
+    }
+    let x = position.x - row.pos.x;
+    let column = layout.column.0;
+    // A caret rounds to the nearest glyph boundary. The click belongs to the
+    // glyph under the pointer, including the right half before that boundary.
+    let index = if row.glyphs.get(column).is_none_or(|glyph| x < glyph.pos.x) {
+        column.checked_sub(1)?
+    } else {
+        column
     };
-    // The immutable text buffer lets TextEdit provide contiguous selection across blocks.
-    show_selectable_text(ui, id, &job.text, body.clone(), false, &mut layouter)
+    let glyph = row.glyphs.get(index)?;
+    (glyph.pos.x <= x && x < glyph.max_x()).then_some(cursor.index.0.saturating_sub(column - index))
+}
+
+fn link_at<'a>(text: &'a str, links: &[LinkLayout], character: usize) -> Option<&'a str> {
+    let link = links.get(links.partition_point(|link| link.characters.end <= character))?;
+    if !link.characters.contains(&character) {
+        return None;
+    }
+    let destination = &text[link.destination.clone()];
+    deshcmd_engine::is_local_document_link(destination).then_some(destination)
+}
+
+struct LinkLayout {
+    characters: Range<usize>,
+    destination: Range<usize>,
+}
+
+struct ImageSlot<'a> {
+    section: usize,
+    character: usize,
+    texture: &'a egui::TextureHandle,
 }
 
 struct ListLayout {
@@ -94,80 +215,251 @@ struct ListLayout {
     prefix_end: usize,
 }
 
-fn document_layout(
+struct DocumentLayout<'a> {
+    job: LayoutJob,
+    lists: Vec<ListLayout>,
+    slots: Vec<ImageSlot<'a>>,
+    links: Vec<LinkLayout>,
+}
+
+fn document_layout<'a>(
     ui: &Ui,
     blocks: &[deshcmd_viewer_host::native::Block],
-) -> (LayoutJob, Vec<ListLayout>) {
+    images: &'a [crate::previews::DocumentImage],
+    follow_links: bool,
+    style: &DocumentStyle,
+) -> DocumentLayout<'a> {
+    use deshcmd_viewer_host::native::abi::{
+        HEADING_LEVEL_MASK, HEADING_LEVEL_SHIFT, LINK, LINK_TARGET, QUOTE, RULE,
+    };
     use deshcmd_viewer_host::native::{BlockKind, EMPHASIS, INLINE_CODE, STRIKETHROUGH, STRONG};
     use egui::TextStyle;
 
-    let body = TextStyle::Body.resolve(ui.style());
-    let heading = TextStyle::Heading.resolve(ui.style());
-    let monospace = TextStyle::Monospace.resolve(ui.style());
+    let body = document_body_font(ui, style);
+    let heading = if style.monospace == Some(true) {
+        body.clone()
+    } else {
+        TextStyle::Heading.resolve(ui.style())
+    };
+    let monospace = if style.monospace == Some(true) {
+        body.clone()
+    } else {
+        TextStyle::Monospace.resolve(ui.style())
+    };
     let mut job = LayoutJob::default();
     let mut lists = Vec::new();
+    let mut links = Vec::new();
+    let mut counted = (0, 0);
+    let mut slots = Vec::with_capacity(images.len());
+    let mut images = images.iter().peekable();
     let format = |font_id| egui::TextFormat {
         font_id,
-        color: TEXT,
+        color: style.foreground.map_or(TEXT, rgb),
         ..Default::default()
     };
     for (index, block) in blocks.iter().enumerate() {
         if index > 0 {
             job.append(
-                block_separator(&blocks[index - 1].kind, &block.kind),
+                block_separator(&blocks[index - 1], block, style),
                 0.,
                 format(body.clone()),
             );
         }
-        let font = match block.kind {
-            BlockKind::Heading => heading.clone(),
-            BlockKind::Code => monospace.clone(),
-            BlockKind::Paragraph | BlockKind::ListItem | BlockKind::ListLine => body.clone(),
-        };
-        let block_start = job.text.len();
-        if block.kind == BlockKind::ListItem {
-            job.append("• ", 0., format(font.clone()));
+        if images.peek().is_some_and(|image| image.block == index)
+            && let Some(image) = images.next()
+        {
+            slots.push(ImageSlot {
+                section: job.sections.len(),
+                character: job.text.chars().count(),
+                texture: &image.texture,
+            });
+            // A dedicated blank line reserves space without adding placeholder glyphs.
+            job.append(
+                "\n",
+                0.,
+                egui::TextFormat {
+                    line_height: Some(1.),
+                    ..format(body.clone())
+                },
+            );
         }
+        let mut base = match block.kind {
+            BlockKind::Heading => format(heading.clone()),
+            BlockKind::Code => format(monospace.clone()),
+            BlockKind::Paragraph
+            | BlockKind::ListItem
+            | BlockKind::ListLine
+            | BlockKind::Image(_) => format(body.clone()),
+        };
+        let code_color = rgb(style.code.unwrap_or([164, 211, 153]));
+        match block.kind {
+            BlockKind::Heading => {
+                let level = block.runs.first().map_or(0, |run| {
+                    (run.styles & HEADING_LEVEL_MASK) >> HEADING_LEVEL_SHIFT
+                });
+                let index = level.saturating_sub(1) as usize;
+                base.color = style.heading_colors.map_or_else(
+                    || {
+                        if index == 0 {
+                            Color32::from_rgb(244, 151, 178)
+                        } else {
+                            Color32::from_rgb(241, 185, 139)
+                        }
+                    },
+                    |colors| rgb(colors[index]),
+                );
+                if level != 0 || style.heading_percent.is_some() {
+                    let sizes = style
+                        .heading_percent
+                        .unwrap_or([145, 128, 117, 110, 105, 100]);
+                    base.font_id.size = body.size * f32::from(sizes[index]) / 100.;
+                }
+                strong_text_format(&mut base);
+            }
+            BlockKind::Code => {
+                base.color = code_color;
+                if style.shade_code.unwrap_or(true) {
+                    base.background = LINE;
+                }
+            }
+            _ => {}
+        }
+
+        let block_start = job.text.len();
+        let marker_color = rgb(style.link.unwrap_or([139, 188, 225]));
+        let marker_format = egui::TextFormat {
+            color: marker_color,
+            ..base.clone()
+        };
+        let marker_end = if block.kind == BlockKind::ListLine {
+            list_marker_end(&block.text)
+        } else {
+            0
+        };
+        if block.kind == BlockKind::ListItem {
+            job.append("• ", 0., marker_format.clone());
+        }
+        let text_start = job.text.len();
+        let mut append = |range: Range<usize>, style: &egui::TextFormat| {
+            let split = marker_end.clamp(range.start, range.end);
+            if range.start < split {
+                job.append(&block.text[range.start..split], 0., marker_format.clone());
+            }
+            if split < range.end {
+                job.append(&block.text[split..range.end], 0., style.clone());
+            }
+        };
         let mut start = 0;
         for run in &block.runs {
             let range = run.start as usize..run.end as usize;
-            if start < range.start {
-                job.append(&block.text[start..range.start], 0., format(font.clone()));
-            }
-            let mut styled = format(font.clone());
+            append(start..range.start, &base);
+            let mut styled = base.clone();
             styled.italics = run.styles & EMPHASIS != 0;
+            if run.styles & (QUOTE | RULE) != 0 && block.kind == BlockKind::Paragraph {
+                styled.color = rgb(style.quote.unwrap_or([153, 189, 184]));
+            }
             if run.styles & INLINE_CODE != 0 {
                 styled.font_id = monospace.clone();
-                styled.background = LINE;
+                styled.font_id.size = base.font_id.size;
+                if style.shade_code.unwrap_or(true) {
+                    styled.background = LINE;
+                }
+                styled.color = code_color;
             }
-            if run.styles & STRONG != 0 {
+            if run.styles & STRONG != 0
+                && (block.kind != BlockKind::Heading || run.styles & INLINE_CODE != 0)
+            {
                 strong_text_format(&mut styled);
-                styled.color = ui.visuals().strong_text_color();
+                if block.kind != BlockKind::Heading && run.styles & INLINE_CODE == 0 {
+                    styled.color = rgb(style.strong.unwrap_or([244, 151, 178]));
+                }
+            }
+            if run.styles & LINK != 0 {
+                styled.color = marker_color;
+                styled.underline = egui::Stroke::new(1., styled.color);
             }
             if run.styles & STRIKETHROUGH != 0 {
                 styled.strikethrough = egui::Stroke::new(1., styled.color);
             }
+            if run.styles & LINK_TARGET != 0
+                && let Some(color) = style.destination
+            {
+                styled.color = rgb(color);
+            }
+            if run.styles & RULE != 0
+                && let Some(color) = style.divider
+            {
+                // Keep the original divider selectable while painting one continuous stroke.
+                styled.strikethrough = egui::Stroke::new(1., rgb(color));
+                styled.color = Color32::TRANSPARENT;
+            }
             start = range.end;
-            job.append(&block.text[range], 0., styled);
+            append(range, &styled);
         }
-        if start < block.text.len() {
-            job.append(&block.text[start..], 0., format(font));
+        append(start..block.text.len(), &base);
+
+        if follow_links {
+            for (index, run) in block.runs.iter().enumerate() {
+                if run.styles & LINK_TARGET == 0 {
+                    continue;
+                }
+                let start = run.start as usize;
+                let end = text_start + run.end as usize;
+                let mut label = start;
+                if start >= 2 && block.text.as_bytes()[start - 2..start] == *b" (" {
+                    let mut label_start = start - 2;
+                    for previous in block.runs[..index].iter().rev() {
+                        if previous.end as usize != label_start
+                            || previous.styles & (LINK | LINK_TARGET) != LINK
+                        {
+                            break;
+                        }
+                        label_start = previous.start as usize;
+                    }
+                    if label_start < start - 2 {
+                        label = label_start;
+                    }
+                }
+                let label = (text_start + label).max(counted.0);
+                let start_character = counted.1 + job.text[counted.0..label].chars().count();
+                let end_character = start_character + job.text[label..end].chars().count();
+                counted = (end, end_character);
+                links.push(LinkLayout {
+                    characters: start_character..end_character,
+                    destination: text_start + start..end,
+                });
+            }
         }
+
         if matches!(block.kind, BlockKind::ListItem | BlockKind::ListLine) {
             let text = &job.text[block_start..];
-            if let Some((marker, item)) = text.trim_start_matches(' ').split_once(' ')
-                && !marker.contains(['\n', '\r', '\t'])
-                && !item.is_empty()
-            {
+            let prefix = list_marker_end(text);
+            if prefix > 0 && prefix < text.len() {
                 lists.push(ListLayout {
                     bytes: block_start..job.text.len(),
-                    prefix_end: job.text.len() - item.trim_start_matches(' ').len(),
+                    prefix_end: block_start + prefix,
                 });
             }
         }
     }
     job.keep_trailing_whitespace = true;
-    (job, lists)
+    DocumentLayout {
+        job,
+        lists,
+        slots,
+        links,
+    }
+}
+
+fn list_marker_end(text: &str) -> usize {
+    let Some((marker, item)) = text.trim_start_matches(' ').split_once(' ') else {
+        return 0;
+    };
+    if !marker.contains(['\n', '\r', '\t']) && !item.is_empty() {
+        text.len() - item.trim_start_matches(' ').len()
+    } else {
+        0
+    }
 }
 
 fn layout_document(
@@ -252,12 +544,28 @@ fn layout_slice(job: &LayoutJob, bytes: Range<usize>, width: f32) -> LayoutJob {
     slice
 }
 
+fn document_body_font(ui: &Ui, style: &DocumentStyle) -> FontId {
+    let mut body = egui::TextStyle::Body.resolve(ui.style());
+    if let Some(size) = style.font_size {
+        body.size = f32::from(size);
+    }
+    match style.monospace {
+        Some(true) => FontId::monospace(body.size),
+        Some(false) => FontId::proportional(body.size),
+        None => body,
+    }
+}
+
 fn block_separator(
-    before: &deshcmd_viewer_host::native::BlockKind,
-    after: &deshcmd_viewer_host::native::BlockKind,
+    before: &deshcmd_viewer_host::native::Block,
+    after: &deshcmd_viewer_host::native::Block,
+    style: &DocumentStyle,
 ) -> &'static str {
     use deshcmd_viewer_host::native::BlockKind::{ListItem, ListLine};
-    if matches!(before, ListItem | ListLine) && matches!(after, ListItem | ListLine) {
+    if matches!(before.kind, ListItem | ListLine)
+        && matches!(after.kind, ListItem | ListLine)
+        && (!style.space_lists.unwrap_or(false) || after.text.starts_with(' '))
+    {
         "\n"
     } else {
         "\n\n"
@@ -274,7 +582,7 @@ fn show_selectable_text(
     font: FontId,
     visible_only: bool,
     layouter: &mut TextLayouter<'_>,
-) -> Id {
+) -> egui::widgets::text_edit::TextEditOutput {
     let previous_selection =
         TextEdit::load_state(ui.ctx(), id).and_then(|state| state.cursor.char_range());
     ui.visuals_mut().selection.bg_fill = SELECTION_BG;
@@ -289,7 +597,7 @@ fn show_selectable_text(
         .desired_width(f32::INFINITY)
         .return_key(None)
         .show(ui);
-    let response = output.response;
+    let response = &output.response;
     // TextEdit collapses the selection on a secondary press or when the menu takes focus.
     let secondary_press = response.contains_pointer()
         && ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Secondary));
@@ -326,12 +634,12 @@ fn show_selectable_text(
                 .state
                 .cursor
                 .set_char_range(Some(egui::text::CCursorRange::select_all_str(text)));
-            output.state.store(ui.ctx(), id);
+            output.state.clone().store(ui.ctx(), id);
             response.request_focus();
             ui.close();
         }
     });
-    id
+    output
 }
 
 pub(crate) struct LargeTextView {

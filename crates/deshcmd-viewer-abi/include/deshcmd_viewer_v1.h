@@ -10,6 +10,26 @@ extern "C" {
 #define DV_ABI_MINOR 6u
 #define DV_DOCUMENT_BLOCK_BYTES UINT64_C(32)
 #define DV_DOCUMENT UINT64_C(1)
+/* Host request capability for extended text styles. */
+#define DV_DOCUMENT_DECORATIONS UINT64_C(64)
+/* Host request capability for local document image references. */
+#define DV_DOCUMENT_IMAGES UINT64_C(128)
+/* Host request capability for document link destinations. */
+#define DV_DOCUMENT_LINKS UINT64_C(256)
+/* When advertised, a viewer may send one presentation before its document.
+ * Call styled_block with DV_PARAGRAPH, a UTF-8 JSON object (<= 2048 bytes),
+ * and one DV_PRESENTATION run spanning the entire object. Normal document
+ * budget charges apply. The record is excluded from displayed/copied text.
+ * Required: "version":1. Optional fields:
+ * background, foreground, code, link, strong, quote, divider, destination:
+ *   RGB arrays [r,g,b] of bytes
+ * heading_colors: six RGB arrays; heading_percent: six integers 75..200
+ * monospace, shade_code, space_lists: booleans
+ * font_size: integer 8..32 points; margins: [horizontal,vertical] 0..48.
+ * Omitted fields use host defaults. */
+#define DV_DOCUMENT_PRESENTATION UINT64_C(512)
+#define DV_PRESENTATION (1u << 12)
+#define DV_MAX_PRESENTATION_BYTES 2048
 #define DV_SURFACE UINT64_C(2)
 #define DV_PAGED_SURFACE UINT64_C(4)
 #define DV_PAGE_METADATA_BYTES UINT64_C(8)
@@ -61,7 +81,14 @@ enum { DV_UNIX_PATH = 1, DV_WINDOWS_PATH };
 enum { DV_PARAGRAPH = 1, DV_HEADING, DV_CODE, DV_LIST_ITEM };
 /* Styled sink only. The text already includes the list marker and indentation. */
 enum { DV_LIST_LINE = 5 };
-enum { DV_EMPHASIS = 1, DV_STRONG = 2, DV_INLINE_CODE = 4, DV_STRIKETHROUGH = 8 };
+enum { DV_EMPHASIS = 1, DV_STRONG = 2, DV_INLINE_CODE = 4, DV_STRIKETHROUGH = 8,
+       DV_LINK = 16, DV_QUOTE = 32, DV_RULE = 64,
+       /* A paragraph with a single full-span run and UTF-8 'alt NUL destination'. */
+       DV_IMAGE = 128 };
+/* Heading level (1–6) in a heading block's styled runs. Zero uses the default. */
+enum { DV_HEADING_LEVEL_SHIFT = 8, DV_HEADING_LEVEL_MASK = 7 << DV_HEADING_LEVEL_SHIFT };
+/* Visible destination after its DV_LINK-styled label and the separator " (". */
+enum { DV_LINK_TARGET = 1 << 11 };
 enum { DV_ACTION = 1, DV_RESIZE, DV_TICK };
 
 typedef struct {

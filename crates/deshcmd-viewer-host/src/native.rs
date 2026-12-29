@@ -1,6 +1,8 @@
 //! Worker-side loading and validation for explicitly approved native viewers.
 use crate::{Package, Prefetch, read_package};
 mod interaction;
+mod presentation;
+pub use presentation::DocumentStyle;
 mod video;
 pub use deshcmd_viewer_abi as abi;
 pub use deshcmd_viewer_abi::{
@@ -55,6 +57,7 @@ pub enum BlockKind {
     Code,
     ListItem,
     ListLine,
+    Image(String),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -91,6 +94,10 @@ pub enum Snapshot {
         end: bool,
     },
     Document(Vec<Block>),
+    StyledDocument {
+        style: Box<DocumentStyle>,
+        blocks: Vec<Block>,
+    },
     Surface {
         width: u32,
         height: u32,
@@ -367,6 +374,10 @@ impl NativeViewer {
             None if cancelled(request) => Err(PreviewError::Cancelled),
             None => status(code).and_then(|()| {
                 let content = output.snapshot.ok_or(PreviewError::InvalidOutput)?;
+                if matches!(&content, Snapshot::StyledDocument { blocks, .. } if blocks.is_empty())
+                {
+                    return Err(PreviewError::InvalidOutput);
+                }
                 match output.interaction {
                     Some(ui) => ui.attach(content),
                     None if matches!(content, Snapshot::Video(_)) => {
@@ -672,7 +683,15 @@ impl<'a> RawRequest<'a> {
             } else {
                 self.budget
             },
-            views: self.views,
+            views: self.views
+                | if self.views & abi::DOCUMENT != 0 {
+                    abi::DOCUMENT_DECORATIONS
+                        | abi::DOCUMENT_IMAGES
+                        | abi::DOCUMENT_LINKS
+                        | abi::DOCUMENT_PRESENTATION
+                } else {
+                    0
+                },
             context: ptr::from_ref(self.request).cast_mut().cast(),
             is_cancelled: Some(check_cancelled),
         };
@@ -799,14 +818,6 @@ unsafe fn write_block(
             if !supported || (bytes.len != 0 && bytes.data.is_null()) {
                 return Err(PreviewError::InvalidOutput);
             }
-            let Snapshot::Document(blocks) =
-                snapshot.get_or_insert_with(|| Snapshot::Document(Vec::new()))
-            else {
-                return Err(PreviewError::InvalidOutput);
-            };
-            if blocks.len() == MAX_BLOCKS {
-                return Err(PreviewError::Limit);
-            }
             // SAFETY: The byte span passed size and null checks.
             let text = std::str::from_utf8(unsafe { span(bytes) })
                 .map_err(|_| PreviewError::InvalidOutput)?;
@@ -819,14 +830,69 @@ unsafe fn write_block(
                 // SAFETY: The budget bounds count and the ABI requires live aligned runs.
                 unsafe { std::slice::from_raw_parts(runs, count as usize) }
             };
+            if let [run] = runs
+                && run.styles == abi::PRESENTATION
+            {
+                if snapshot.is_some()
+                    || kind != BlockKind::Paragraph
+                    || run.start != 0
+                    || run.end as usize != text.len()
+                {
+                    return Err(PreviewError::InvalidOutput);
+                }
+                *snapshot = Some(Snapshot::StyledDocument {
+                    style: Box::new(DocumentStyle::parse(text)?),
+                    blocks: Vec::new(),
+                });
+                return Ok(());
+            }
+            let blocks = match snapshot.get_or_insert_with(|| Snapshot::Document(Vec::new())) {
+                Snapshot::Document(blocks) | Snapshot::StyledDocument { blocks, .. } => blocks,
+                _ => return Err(PreviewError::InvalidOutput),
+            };
+            if blocks.len() == MAX_BLOCKS {
+                return Err(PreviewError::Limit);
+            }
+            if let [run] = runs
+                && run.styles == abi::IMAGE
+            {
+                let Some((alt, destination)) = text.split_once('\0') else {
+                    return Err(PreviewError::InvalidOutput);
+                };
+                if kind != BlockKind::Paragraph
+                    || run.start != 0
+                    || run.end as usize != text.len()
+                    || destination.contains('\0')
+                {
+                    return Err(PreviewError::InvalidOutput);
+                }
+                blocks.push(Block {
+                    kind: BlockKind::Image(destination.to_owned()),
+                    text: alt.to_owned(),
+                    runs: Vec::new(),
+                });
+                return Ok(());
+            }
+            let styles = EMPHASIS
+                | STRONG
+                | INLINE_CODE
+                | STRIKETHROUGH
+                | abi::LINK
+                | abi::QUOTE
+                | abi::RULE
+                | abi::HEADING_LEVEL_MASK
+                | abi::LINK_TARGET;
             let mut end = 0;
             for run in runs {
+                let level = (run.styles & abi::HEADING_LEVEL_MASK) >> abi::HEADING_LEVEL_SHIFT;
                 if run.start < end
                     || run.start >= run.end
                     || !text.is_char_boundary(run.start as usize)
                     || !text.is_char_boundary(run.end as usize)
                     || run.styles == 0
-                    || run.styles & !(EMPHASIS | STRONG | INLINE_CODE | STRIKETHROUGH) != 0
+                    || run.styles & !styles != 0
+                    || level > 6
+                    || (level != 0 && kind != BlockKind::Heading)
                 {
                     return Err(PreviewError::InvalidOutput);
                 }
@@ -1075,7 +1141,7 @@ mod tests {
                 styles: EMPHASIS | INLINE_CODE,
             },
         ];
-        let validate = |runs: &[TextRun], budget| {
+        let validate = |kind, runs: &[TextRun], budget| {
             let mut output = Output {
                 remaining: budget,
                 document_remaining: budget,
@@ -1091,7 +1157,7 @@ mod tests {
             unsafe {
                 styled_block(
                     ptr::from_mut(&mut output).cast(),
-                    abi::PARAGRAPH,
+                    kind,
                     abi::Span::new(text.as_bytes()),
                     runs.as_ptr(),
                     runs.len() as u32,
@@ -1099,8 +1165,25 @@ mod tests {
             };
             output.failure
         };
-        assert_eq!(validate(&valid, cost), None);
-        assert_eq!(validate(&valid, cost - 1), Some(PreviewError::Limit));
+        assert_eq!(validate(abi::PARAGRAPH, &valid, cost), None);
+        assert_eq!(
+            validate(abi::PARAGRAPH, &valid, cost - 1),
+            Some(PreviewError::Limit)
+        );
+        let heading = TextRun {
+            styles: 2 << abi::HEADING_LEVEL_SHIFT,
+            ..valid[0]
+        };
+        assert_eq!(validate(abi::HEADING, &[heading], cost), None);
+        assert_eq!(
+            validate(abi::PARAGRAPH, &[heading], cost),
+            Some(PreviewError::InvalidOutput)
+        );
+        let link = TextRun {
+            styles: abi::LINK | abi::QUOTE,
+            ..valid[0]
+        };
+        assert_eq!(validate(abi::PARAGRAPH, &[link], cost), None);
         for bad in [
             TextRun {
                 start: 0,
@@ -1120,7 +1203,7 @@ mod tests {
             },
         ] {
             assert_eq!(
-                validate(&[valid[0], bad], cost),
+                validate(abi::PARAGRAPH, &[valid[0], bad], cost),
                 Some(PreviewError::InvalidOutput)
             );
         }

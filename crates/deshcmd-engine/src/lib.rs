@@ -1,5 +1,7 @@
 mod archives;
 mod changes;
+mod document_image;
+pub use document_image::{is_local_document_link, preview_document_image};
 mod custom_commands;
 mod listing;
 pub mod multi_rename;
@@ -234,6 +236,7 @@ pub struct Tab {
     generation: u64,
     nav_revision: u64,
     pending_navigation: Option<PathBuf>,
+    pending_link_source: Option<PathBuf>,
     cached_history: Option<PathBuf>,
     deferred_recovery: Option<PathBuf>,
     waiting_for_archive: bool,
@@ -284,6 +287,7 @@ impl Tab {
             generation: 0,
             nav_revision: 0,
             pending_navigation: None,
+            pending_link_source: None,
             cached_history: None,
             deferred_recovery: None,
             waiting_for_archive: false,
@@ -338,6 +342,7 @@ impl Tab {
         self.nav_revision += 1;
         self.pending_reveal = None;
         self.pending_navigation = None;
+        self.pending_link_source = None;
         self.cached_history = None;
     }
     pub fn can_back(&self) -> bool {
@@ -692,6 +697,9 @@ impl Tab {
         }
     }
     fn choose_provisional_cursor(&mut self) {
+        if self.pending_link_source.is_some() {
+            self.cancel_navigation();
+        }
         self.pending_reveal = None;
         if self.provisional() {
             self.provisional_focus = true;
@@ -796,6 +804,11 @@ pub enum Command {
         background: bool,
     },
     RevealPreview(Side, search::Hit),
+    FollowDocumentLink {
+        side: Side,
+        document: PathBuf,
+        destination: String,
+    },
     History(Side, usize),
     CancelNavigation(Side),
     Back(Side),
@@ -1177,6 +1190,13 @@ impl Engine {
                 background,
             } => self.reveal(side, hit, background, false)?,
             Command::RevealPreview(side, hit) => self.reveal(side, hit, false, true)?,
+            Command::FollowDocumentLink {
+                side,
+                document,
+                destination,
+            } => {
+                self.follow_document_link(side, &document, &destination)?;
+            }
             Command::CancelNavigation(side) => self.tab_mut(side).cancel_navigation(),
             Command::History(side, index) => self.request_history(side, Some(index), false)?,
             Command::Back(side) => self.request_history(side, None, true)?,

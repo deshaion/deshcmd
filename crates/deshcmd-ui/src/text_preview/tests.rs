@@ -217,7 +217,7 @@ fn rendered_document_wraps_scrolls_and_copies_across_styled_blocks() {
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let scroll = egui::ScrollArea::vertical().show(ui, |ui| {
-                        show_document(ui, id, &blocks);
+                        show_document(ui, id, &blocks, &[], false, &DocumentStyle::default());
                     });
                     offset = scroll.state.unclamped_offset().y;
                 });
@@ -301,7 +301,13 @@ fn strong_runs_use_distinct_glyphs_with_both_ui_fonts() {
         let ctx = egui::Context::default();
         install(&ctx, font);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let (job, _) = document_layout(ui, std::slice::from_ref(&block));
+            let DocumentLayout { job, .. } = document_layout(
+                ui,
+                std::slice::from_ref(&block),
+                &[],
+                false,
+                &DocumentStyle::default(),
+            );
             let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
             let glyphs = &galley.rows[0].glyphs;
             assert_ne!(glyphs[0].uv_rect, glyphs[2].uv_rect, "body uses {font:?}");
@@ -332,7 +338,13 @@ fn adjacent_identically_styled_runs_share_a_shaping_section() {
     };
     let ctx = egui::Context::default();
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let (job, _) = document_layout(ui, std::slice::from_ref(&block));
+        let DocumentLayout { job, .. } = document_layout(
+            ui,
+            std::slice::from_ref(&block),
+            &[],
+            false,
+            &DocumentStyle::default(),
+        );
         assert_eq!(job.sections.len(), 1);
         assert!(job.sections[0].format.italics);
     });
@@ -374,7 +386,7 @@ fn wrapped_list_rows_align_with_item_text_and_copy_without_extra_spaces() {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    show_document(ui, id, &blocks);
+                    show_document(ui, id, &blocks, &[], false, &DocumentStyle::default());
                 });
             },
         );
@@ -418,4 +430,354 @@ fn wrapped_list_rows_align_with_item_text_and_copy_without_extra_spaces() {
             .commands
             .contains(&egui::OutputCommand::CopyText(expected))
     );
+}
+
+#[test]
+fn document_layout_distinguishes_headings_links_lists_and_code() {
+    use deshcmd_viewer_host::native::{Block, BlockKind, TextRun, abi};
+    let plain = |kind, text: &str| Block {
+        kind,
+        text: text.into(),
+        runs: Vec::new(),
+    };
+    let decorated = |kind, text: &str, styles| Block {
+        runs: vec![TextRun {
+            start: 0,
+            end: text.len() as u32,
+            styles,
+        }],
+        ..plain(kind, text)
+    };
+    let blocks = [
+        decorated(BlockKind::Heading, "Main", 1 << abi::HEADING_LEVEL_SHIFT),
+        decorated(BlockKind::Heading, "Detail", 2 << abi::HEADING_LEVEL_SHIFT),
+        decorated(BlockKind::Paragraph, "Example", abi::LINK),
+        plain(BlockKind::ListLine, "1. Item"),
+        plain(BlockKind::Code, "let x = 1;"),
+    ];
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let DocumentLayout { job, lists, .. } =
+            document_layout(ui, &blocks, &[], false, &DocumentStyle::default());
+        assert_eq!(
+            job.text,
+            "Main\n\nDetail\n\nExample\n\n1. Item\n\nlet x = 1;"
+        );
+        let format = |text| {
+            &job.sections
+                .iter()
+                .find(|section| {
+                    job.text[section.byte_range.start.0..section.byte_range.end.0].starts_with(text)
+                })
+                .expect(text)
+                .format
+        };
+        assert!(format("Main").font_id.size > format("Detail").font_id.size);
+        assert_ne!(format("Main").color, format("Detail").color);
+        assert_ne!(format("Example").underline, egui::Stroke::NONE);
+        assert_ne!(format("1. ").color, format("Item").color);
+        assert_ne!(format("let x = 1;").background, Color32::TRANSPARENT);
+        assert_eq!(lists.len(), 1);
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn document_image_fits_the_pane_and_preserves_select_all() {
+    use crate::previews::DocumentImage;
+    use deshcmd_viewer_host::native::{Block, BlockKind};
+
+    let ctx = egui::Context::default();
+    let texture = ctx.load_texture(
+        "test image",
+        egui::ColorImage::filled([200, 100], Color32::GREEN),
+        egui::TextureOptions::LINEAR,
+    );
+    let texture_id = texture.id();
+    let images = [DocumentImage { block: 1, texture }];
+    let blocks = [
+        Block {
+            kind: BlockKind::Paragraph,
+            text: "Before".into(),
+            runs: vec![],
+        },
+        Block {
+            kind: BlockKind::Image("ignored.png".into()),
+            text: "Café".into(),
+            runs: vec![],
+        },
+        Block {
+            kind: BlockKind::Paragraph,
+            text: "After".into(),
+            runs: vec![],
+        },
+    ];
+    let id = Id::unique("document with image");
+    let render = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(160., 320.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                show_document(ui, id, &blocks, &images, false, &reading_style());
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+
+    let frame = render(vec![]);
+    let image = frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id => Some(mesh.calc_bounds()),
+            _ => None,
+        })
+        .expect("visible image mesh");
+    assert!(image.width() <= 160.);
+    assert!((image.width() / image.height() - 2.).abs() < 0.01);
+    let text = frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("Before") => Some(text),
+            _ => None,
+        })
+        .expect("selectable document galley");
+    let caption = text.galley.text().find("Café").unwrap();
+    let caption_row = text
+        .galley
+        .pos_from_cursor(egui::text::CCursor::new(caption));
+    assert!(image.bottom() <= text.pos.y + caption_row.top());
+
+    ctx.memory_mut(|memory| memory.request_focus(id));
+    render(vec![egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }]);
+    let copied = render(vec![egui::Event::Copy]);
+    assert!(copied.platform_output.commands.iter().any(|command| {
+        matches!(command, egui::OutputCommand::CopyText(text)
+            if text.split_whitespace().eq(["Before", "Café", "After"]))
+    }));
+}
+
+#[test]
+fn local_link_label_can_be_clicked_and_web_link_stays_copyable() {
+    use deshcmd_viewer_host::native::{Block, BlockKind, TextRun, abi};
+    let text = "Café guide (docs/a%20b.md) and Web (https://example.com)";
+    let range = |part: &str, styles| {
+        let start = text.find(part).unwrap();
+        TextRun {
+            start: start as u32,
+            end: (start + part.len()) as u32,
+            styles,
+        }
+    };
+    let block = Block {
+        kind: BlockKind::Paragraph,
+        text: text.to_owned(),
+        runs: vec![
+            range("Café", abi::LINK | abi::STRONG),
+            range(" guide", abi::LINK),
+            range("docs/a%20b.md", abi::LINK_TARGET),
+            range("Web", abi::LINK),
+            range("https://example.com", abi::LINK_TARGET),
+        ],
+    };
+    let ctx = egui::Context::default();
+    let id = Id::unique("local document link test");
+    let render = |events| {
+        let mut destination = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(340., 200.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                destination = show_document(
+                    ui,
+                    id,
+                    std::slice::from_ref(&block),
+                    &[],
+                    true,
+                    &reading_style(),
+                )
+                .1;
+            },
+        );
+        output.textures_delta.clear();
+        (output, destination)
+    };
+    let (frame, destination) = render(vec![]);
+    assert_eq!(destination, None);
+    let shape = frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with("Café") => Some(text),
+            _ => None,
+        })
+        .expect("document text");
+    let click = |word: &str| {
+        let offset = text[..text.find(word).unwrap()].chars().count();
+        let start = shape
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(offset))
+            .center();
+        let end = shape
+            .galley
+            .pos_from_cursor(egui::text::CCursor::new(offset + 1))
+            .center();
+        let pos = shape.pos + start.lerp(end, 0.75).to_vec2();
+        let event = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(vec![egui::Event::PointerMoved(pos), event(true)]);
+        render(vec![event(false)]).1
+    };
+    assert_eq!(click("Web"), None);
+    assert_eq!(click("Café").as_deref(), Some("docs/a%20b.md"));
+    let keyboard = render(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    }]);
+    assert_eq!(keyboard.1.as_deref(), Some("docs/a%20b.md"));
+}
+
+fn reading_style() -> DocumentStyle {
+    DocumentStyle::parse(
+        r#"{"version":1,"background":[57,57,57],"foreground":[238,238,238],
+        "monospace":true,"space_lists":true,"shade_code":false,"divider":[139,139,139]}"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn markdown_uses_charcoal_surface_and_plain_monospace_code() {
+    use deshcmd_viewer_host::native::{Block, BlockKind, TextRun, abi};
+
+    let blocks = [
+        Block {
+            kind: BlockKind::Paragraph,
+            text: "Text".into(),
+            runs: vec![],
+        },
+        Block {
+            kind: BlockKind::ListLine,
+            text: "1. First".into(),
+            runs: vec![],
+        },
+        Block {
+            kind: BlockKind::ListLine,
+            text: "    • Nested".into(),
+            runs: vec![],
+        },
+        Block {
+            kind: BlockKind::ListLine,
+            text: "2. Last".into(),
+            runs: vec![],
+        },
+        Block {
+            kind: BlockKind::Code,
+            text: "code".into(),
+            runs: vec![],
+        },
+        Block {
+            kind: BlockKind::Paragraph,
+            text: "----------------".into(),
+            runs: vec![TextRun {
+                start: 0,
+                end: 16,
+                styles: abi::RULE,
+            }],
+        },
+    ];
+    let ctx = egui::Context::default();
+    install(&ctx, UiFont::UbuntuLight);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let DocumentLayout { job, .. } = document_layout(ui, &blocks, &[], false, &reading_style());
+        assert_eq!(
+            job.text,
+            "Text\n\n1. First\n    • Nested\n\n2. Last\n\ncode\n\n----------------",
+        );
+        let format = |byte: usize| {
+            &job.sections
+                .iter()
+                .find(|section| section.byte_range.contains(&byte.into()))
+                .unwrap()
+                .format
+        };
+        assert_eq!(format(0).font_id.family, egui::FontFamily::Monospace);
+        assert_eq!(format(0).color, Color32::from_gray(238));
+        let code = format(job.text.find("code").unwrap());
+        assert_ne!(code.color, Color32::from_gray(238));
+        assert_eq!(code.background, Color32::TRANSPARENT);
+        assert_ne!(format(job.text.len() - 1).strikethrough, egui::Stroke::NONE);
+        show_document(
+            ui,
+            Id::unique("Markdown reading surface"),
+            &blocks,
+            &[],
+            false,
+            &reading_style(),
+        );
+    });
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Rect(rect)
+            if rect.fill == Color32::from_gray(57) && rect.rect.is_positive())
+    }));
+    output.textures_delta.clear();
+}
+
+#[test]
+fn markdown_background_covers_scrolled_viewport() {
+    use deshcmd_viewer_host::native::{Block, BlockKind};
+    let blocks = [Block {
+        kind: BlockKind::Paragraph,
+        text: "line\n".repeat(100),
+        runs: vec![],
+    }];
+    let ctx = egui::Context::default();
+    let mut viewport = Rect::NOTHING;
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(320., 180.))),
+            ..Default::default()
+        },
+        |ui| {
+            let scroll = egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .vertical_scroll_offset(110.)
+                .show(ui, |ui| {
+                    show_document(
+                        ui,
+                        Id::unique("scrolled Markdown"),
+                        &blocks,
+                        &[],
+                        false,
+                        &reading_style(),
+                    );
+                });
+            viewport = scroll.inner_rect;
+        },
+    );
+    output.textures_delta.clear();
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Rect(rect)
+            if rect.fill == Color32::from_gray(57) && rect.rect.contains_rect(viewport))
+    }));
 }

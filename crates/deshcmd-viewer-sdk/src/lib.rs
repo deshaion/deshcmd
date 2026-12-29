@@ -353,6 +353,26 @@ impl Output<'_> {
         })
     }
 
+    /// Send a v1 JSON style once before document content when the request
+    /// advertises DOCUMENT_PRESENTATION. See the ABI header for field limits.
+    pub fn document_style(&mut self, json: &str) -> Result<()> {
+        if self.styled.is_none() {
+            return Err(Failure::Unsupported);
+        }
+        if json.is_empty() || json.len() > abi::MAX_PRESENTATION_BYTES {
+            return Err(Failure::Limit);
+        }
+        self.styled_block(
+            Block::Paragraph,
+            json,
+            &[TextRun {
+                start: 0,
+                end: json.len() as u32,
+                styles: abi::PRESENTATION,
+            }],
+        )
+    }
+
     pub fn block(&mut self, kind: Block, text: &str) -> Result<()> {
         self.styled_block(kind, text, &[])
     }

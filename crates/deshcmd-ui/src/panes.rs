@@ -1995,7 +1995,7 @@ fn show_preview(
                 let first = first.clone();
                 previews.show_page(&mut ui, entry, &first);
             }
-            Some(CachedPreview::Document(blocks)) => {
+            Some(CachedPreview::Document(blocks, images, style)) => {
                 let id = ui.scope_id().with((
                     "plugin-document",
                     plugin_generation,
@@ -2003,15 +2003,28 @@ fn show_preview(
                     entry.modified,
                     entry.size,
                 ));
-                return Some(
-                    egui::ScrollArea::vertical()
-                        .id_salt(id)
-                        .auto_shrink([false, false])
-                        .show(&mut ui, |ui| {
-                            crate::text_preview::show_document(ui, id, blocks)
-                        })
-                        .inner,
-                );
+                let (id, destination) = egui::ScrollArea::vertical()
+                    .id_salt(id)
+                    .auto_shrink([false, false])
+                    .show(&mut ui, |ui| {
+                        crate::text_preview::show_document(
+                            ui,
+                            id,
+                            blocks,
+                            images,
+                            entry.archive.is_none(),
+                            style.as_deref().unwrap_or(&Default::default()),
+                        )
+                    })
+                    .inner;
+                if let Some(destination) = destination {
+                    actions.push(Action::Command(Command::FollowDocumentLink {
+                        side: source,
+                        document: entry.path.clone(),
+                        destination,
+                    }));
+                }
+                return Some(id);
             }
             Some(CachedPreview::None) => {
                 ui.label(label("Preview unavailable for this file.", 13., SUB));
