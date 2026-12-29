@@ -34,7 +34,7 @@ macOS DMGs from prereleases or releases without configured update signing have a
 
 On Windows, use the direct EXE from a stable release with signed updates. The updater fetches `deshcmd-windows-x86_64.zip`, which contains the same executable. On Linux, extract the executable from `deshcmd-linux-x86_64.tar.gz` or `deshcmd-linux-aarch64.tar.gz` into a folder you can write to.
 
-On macOS, install `DeshCmd.app` from the DMG or extract it from `deshcmd-macos-aarch64-app.tar.gz` or `deshcmd-macos-x86_64-app.tar.gz`. Put the app in Applications or another folder where you can replace it.
+The macOS packages target macOS 12 (Monterey) or later on Apple Silicon and Intel. Install `DeshCmd.app` from the DMG or extract it from `deshcmd-macos-aarch64-app.tar.gz` or `deshcmd-macos-x86_64-app.tar.gz`. Put the app in Applications or another folder where you can replace it.
 
 Choose **Help → Check for Updates…** and then **Install and Restart** when a newer version is ready. You can dismiss an in-progress check and reopen it from Help while it runs.
 
